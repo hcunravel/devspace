@@ -4,6 +4,71 @@ DevSpace brings a Codex-style coding-agent loop to ChatGPT and other MCP hosts:
 inspect the repo, follow local instructions, make scoped edits, run
 verification, and show the user what changed.
 
+## Unified DevSpace Lab Entry Point
+
+`devspace-lab` is the primary user-facing workspace. It combines durable
+Goal/Plan/report workflows with direct workspace tools and explicit subagent
+delegation.
+
+Choose one execution mode from the user's request:
+
+- `Audit`: inspect and verify without modifying files.
+- `Design`: produce exact scope, verification, rollback, and risks without modifying files.
+- `Direct Implementation`: use `edit` and `write` directly for an explicitly approved, small, bounded change.
+- `Delegated Implementation`: use `run_subagent_task` only after the user explicitly requests or approves delegation.
+
+Direct Implementation normally stays within three files and roughly 150
+changed lines, with clear target files and known verification. These are
+advisory thresholds. Broad refactors, migrations, unresolved cross-module
+failures, new core dependencies, or protected runtime changes should return to
+Design or use explicit delegation.
+
+DevSpace Lab never starts Codex, Claude, OpenCode, or another provider merely
+because a task appears complex. Delegation remains visible through the selected
+profile/provider and returned session identifier.
+
+Before a Codex worker starts, DevSpace Lab reads the live five-hour and weekly
+Codex quota through the local Codex app-server. `check_codex_quota` combines
+those windows with the selected task, model, and thinking level and returns:
+
+- `READY`: enough conservative headroom
+- `CAUTION`: enough hard reserve, but less than a 10% safety margin
+- `BLOCKED`: the task reserve exceeds a live quota window
+- `UNAVAILABLE`: live quota could not be verified
+
+`run_subagent_task` automatically performs the same preflight. It starts only
+on `READY` unless the user explicitly approves `allowQuotaRisk=true`. The task
+reserve is intentionally conservative and is not presented as an exact token
+or quota-cost prediction.
+
+The older Play a God connector remains available as a compatibility fallback
+during V1 acceptance. It is not removed or required for new DevSpace Lab
+workflows.
+
+## Task Contract
+
+For non-trivial Codex work, describe the result before prescribing the steps.
+A generated Codex Task should make these parts explicit:
+
+- `User-visible Result`: what the user should be able to see or do when the task is complete
+- `Deliverables`: the files, behavior, or review artifact that must be produced
+- `Context`: only the sources that can change the result and why they matter
+- `Scope` and `Forbidden`: the few boundaries that prevent real damage or rework
+- `Acceptance Criteria`: observable conditions that define completion
+- `Verification`: focused commands, replay, or artifact inspection that provides evidence
+- `Final Check`: a last comparison of the result, evidence, boundaries, and remaining unknowns
+
+Use only the fields that help for small tasks. Do not turn the contract into a
+prompt-filling ritual. When a task references a source workflow report, the
+executor must read that complete report; the excerpt embedded in the task is
+only a preview.
+
+After the first result, prefer a focused follow-up in the same subagent session
+when the user wants a specific correction. Re-state the requested change, keep
+the accepted parts unchanged, re-run the affected verification, and perform
+acceptance only after the revised result is complete. Start a new session when
+the goal or scope materially changes.
+
 ## Open One Workspace
 
 ChatGPT should call `open_workspace` once for a project folder:
@@ -111,6 +176,13 @@ DevSpace exposes these tool names:
 - `edit`
 - `bash`
 
+Unified workflow and delegation additionally expose:
+
+- `get_plan`, `update_plan`, `get_goal`, `create_goal`, `update_goal`
+- `write_workflow_report`, `create_codex_task`, `create_acceptance_report`
+- `check_codex_quota`, `run_subagent_task`, `show_subagent`, `list_subagents`
+- `commit_accepted_task`
+
 By default, DevSpace also runs in `DEVSPACE_TOOL_MODE=minimal`, so dedicated
 `grep`, `glob`, and `ls` tools are hidden. Use `bash` with command-line tools
 such as `rg`, `find`, and `ls` for search and directory inspection.
@@ -153,3 +225,20 @@ The shell tool is for commands that belong in a terminal:
 
 File writes should go through the edit/write tools rather than shell
 redirection, heredocs, `tee`, `sed -i`, or generated scripts.
+
+## Accepted Commit
+
+Acceptance and Git commit are separate gates. A PASS report should record the
+exact workspace-relative `acceptedFiles` it covers.
+
+Call `commit_accepted_task` first with `confirm=false`. The preview verifies:
+
+- the acceptance verdict is PASS
+- every requested file is named by the acceptance report
+- every requested file still has an uncommitted change
+- no unrelated file is already staged
+- no credential, database, logs, or sessions path is included
+
+After showing that preview, call again with `confirm=true` only when the user
+explicitly approves. The tool stages and commits only those accepted files and
+never pushes.

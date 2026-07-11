@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { ServerConfig } from "./config.js";
+import { ProcessSessionManager } from "./process-sessions.js";
+import { createReviewCheckpointManager } from "./review-checkpoints.js";
+import { createMcpServer } from "./server.js";
+import {
+  directWorkspaceToolsEnabled,
+  restrictedShellBlockReason,
+  unifiedWorkspaceCapabilities,
+  unifiedWorkspaceInstruction,
+} from "./unified-capabilities.js";
+import { WorkspaceRegistry } from "./workspaces.js";
+
+const root = await mkdtemp(join(tmpdir(), "devspace-unified-lab-test-"));
+const workspaceRoot = join(root, "workspace");
+const config: ServerConfig = {
+  host: "127.0.0.1",
+  port: 7677,
+  oauth: {
+    ownerToken: "test-owner-token-1234567890",
+    accessTokenTtlSeconds: 3600,
+    refreshTokenTtlSeconds: 86400,
+    scopes: ["devspace"],
+    allowedRedirectHosts: ["localhost"],
+  },
+  allowedRoots: [workspaceRoot],
+  allowedHosts: ["127.0.0.1"],
+  publicBaseUrl: "http://127.0.0.1:7677/lab",
+  toolMode: "full",
+  widgets: "off",
+  stateDir: join(root, "state"),
+  worktreeRoot: join(root, "worktrees"),
+  skillsEnabled: true,
+  skillPaths: [],
+  devspaceSkillsDir: join(root, "skills"),
+  devspaceAgentsDir: join(root, "agents"),
+  subagents: false,
+  agentDir: join(root, "agent-home"),
+  readOnlyLab: true,
+  logging: {
+    level: "silent",
+    format: "json",
+    requests: false,
+    assets: false,
+    toolCalls: false,
+    shellCommands: false,
+    trustProxy: false,
+  },
+};
+
+assert.equal(directWorkspaceToolsEnabled(config), true);
+const capabilities = unifiedWorkspaceCapabilities(config);
+assert.deepEqual(capabilities.directTools, ["read", "edit", "write", "bash", "grep", "glob", "ls"]);
+assert.equal(capabilities.delegation.explicitOnly, true);
+assert.equal(capabilities.delegation.automatic, false);
+assert.equal(capabilities.delegation.providersEnabled, false);
+assert.match(unifiedWorkspaceInstruction(config), /Audit:/);
+assert.match(unifiedWorkspaceInstruction(config), /Direct Implementation:/);
+assert.match(unifiedWorkspaceInstruction(config), /Delegated Implementation:/);
+assert.match(unifiedWorkspaceInstruction(config), /Never start codex-worker/);
+
+assert.equal(restrictedShellBlockReason("pwd"), undefined);
+assert.equal(restrictedShellBlockReason("git status --short --branch"), undefined);
+assert.equal(restrictedShellBlockReason("npm test"), undefined);
+for (const command of [
+  "printf x > changed.txt",
+  "cat <<EOF\nchanged\nEOF",
+  "printf x | tee changed.txt",
+  "python3 -c 'open(\"changed.txt\", \"w\").write(\"x\")'",
+  "touch changed.txt",
+]) {
+  assert.match(restrictedShellBlockReason(command) ?? "", /restricted-shell policy/);
+}
+
+await writeFile(join(root, "outside.txt"), "outside\n");
+const processSessions = new ProcessSessionManager();
+const server = createMcpServer(
+  config,
+  new WorkspaceRegistry(config),
+  createReviewCheckpointManager(),
+  processSessions,
+  [],
+);
+const client = new Client({ name: "devspace-unified-lab-test", version: "1.0.0" });
+const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+function resultText(result: unknown): string {
+  const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
+  const content = Array.isArray(record.content) ? record.content : [];
+  return content
+    .map((item) => (item && typeof item === "object" && "text" in item ? String(item.text) : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function callExpectError(name: string, args: Record<string, unknown>): Promise<string> {
+  try {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true, `${name} should return an MCP tool error`);
+    return resultText(result);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+try {
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const toolList = await client.listTools();
+  const toolNames = toolList.tools.map((tool) => tool.name);
+  for (const expected of [
+    "open_workspace",
+    "read",
+    "edit",
+    "write",
+    "bash",
+    "get_plan",
+    "update_plan",
+    "create_codex_task",
+    "create_acceptance_report",
+    "commit_accepted_task",
+    "check_codex_quota",
+    "run_subagent_task",
+    "show_subagent",
+  ]) {
+    assert.ok(toolNames.includes(expected), `missing unified tool: ${expected}`);
+  }
+
+  const opened = await client.callTool({
+    name: "open_workspace",
+    arguments: { path: workspaceRoot },
+  });
+  assert.equal(opened.isError, undefined);
+  const openedStructured = opened.structuredContent as Record<string, unknown>;
+  const workspaceId = String(openedStructured.workspaceId);
+  const openedCapabilities = openedStructured.capabilities as UnifiedCapabilityResult;
+  assert.deepEqual(openedCapabilities.directTools, capabilities.directTools);
+  assert.equal(openedCapabilities.delegation.explicitOnly, true);
+  assert.equal(openedCapabilities.delegation.automatic, false);
+  assert.match(resultText(opened), /Execution modes: Audit, Design, Direct Implementation, Delegated Implementation/);
+  assert.match(resultText(opened), /Delegation: explicit only/);
+
+  // Direct tools work even when subagents are disabled, proving that direct
+  // implementation does not depend on or silently invoke a provider.
+  const writeResult = await client.callTool({
+    name: "write",
+    arguments: { workspaceId, path: "sample.txt", content: "alpha\nbeta\n" },
+  });
+  assert.equal(writeResult.isError, undefined);
+  assert.equal(await readFile(join(workspaceRoot, "sample.txt"), "utf8"), "alpha\nbeta\n");
+
+  const editResult = await client.callTool({
+    name: "edit",
+    arguments: {
+      workspaceId,
+      path: "sample.txt",
+      edits: [{ oldText: "beta", newText: "gamma" }],
+    },
+  });
+  assert.equal(editResult.isError, undefined);
+  assert.equal(await readFile(join(workspaceRoot, "sample.txt"), "utf8"), "alpha\ngamma\n");
+
+  const beforeMissingEdit = await readFile(join(workspaceRoot, "sample.txt"), "utf8");
+  await callExpectError("edit", {
+    workspaceId,
+    path: "sample.txt",
+    edits: [{ oldText: "missing", newText: "changed" }],
+  });
+  assert.equal(await readFile(join(workspaceRoot, "sample.txt"), "utf8"), beforeMissingEdit);
+
+  await client.callTool({
+    name: "write",
+    arguments: { workspaceId, path: "repeated.txt", content: "same\nsame\n" },
+  });
+  const beforeRepeatedEdit = await readFile(join(workspaceRoot, "repeated.txt"), "utf8");
+  await callExpectError("edit", {
+    workspaceId,
+    path: "repeated.txt",
+    edits: [{ oldText: "same", newText: "changed" }],
+  });
+  assert.equal(await readFile(join(workspaceRoot, "repeated.txt"), "utf8"), beforeRepeatedEdit);
+
+  const outsideError = await callExpectError("write", {
+    workspaceId,
+    path: "../outside.txt",
+    content: "changed\n",
+  });
+  assert.match(outsideError, /outside allowed roots|outside workspace root/i);
+  assert.equal(await readFile(join(root, "outside.txt"), "utf8"), "outside\n");
+
+  const allowedBash = await client.callTool({
+    name: "bash",
+    arguments: { workspaceId, command: "pwd", timeout: 5 },
+  });
+  assert.equal(allowedBash.isError, undefined);
+  assert.match(resultText(allowedBash), new RegExp(workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+  for (const command of ["printf x > blocked.txt", "cat <<EOF\nblocked\nEOF"] ) {
+    const shellError = await callExpectError("bash", { workspaceId, command, timeout: 5 });
+    assert.match(shellError, /restricted-shell policy/);
+  }
+  await assert.rejects(() => access(join(workspaceRoot, "blocked.txt")));
+} finally {
+  await client.close();
+  await server.close();
+  processSessions.shutdown();
+  await rm(root, { recursive: true, force: true });
+}
+
+interface UnifiedCapabilityResult {
+  directTools: string[];
+  delegation: {
+    explicitOnly: boolean;
+    automatic: boolean;
+  };
+}
