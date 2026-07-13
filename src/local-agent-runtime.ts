@@ -6,14 +6,13 @@ import type {
   SandboxMode,
   ThreadOptions,
 } from "@openai/codex-sdk";
-
-export type LocalAgentWriteMode = "read_only" | "allowed" | "full_access";
+import type { LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 
 export interface LocalAgentRunInput {
   prompt: string;
   workspace: string;
   providerSessionId?: string;
-  writeMode?: LocalAgentWriteMode;
+  executionPolicy: LocalAgentExecutionPolicy;
   model?: string;
   thinking?: string;
 }
@@ -42,14 +41,13 @@ interface CodexClientLike {
 
 type CodexFactory = (options?: CodexOptions) => CodexClientLike;
 
-function sandboxModeFor(writeMode: LocalAgentWriteMode | undefined): SandboxMode {
-  switch (writeMode) {
-    case "allowed":
+function sandboxModeFor(policy: LocalAgentExecutionPolicy): SandboxMode {
+  switch (policy) {
+    case "workspace_write":
       return "workspace-write";
     case "full_access":
       return "danger-full-access";
     case "read_only":
-    case undefined:
       return "read-only";
   }
 }
@@ -57,7 +55,7 @@ function sandboxModeFor(writeMode: LocalAgentWriteMode | undefined): SandboxMode
 function threadOptionsFor(input: LocalAgentRunInput): ThreadOptions {
   return {
     workingDirectory: input.workspace,
-    sandboxMode: sandboxModeFor(input.writeMode),
+    sandboxMode: sandboxModeFor(input.executionPolicy),
     approvalPolicy: "never",
     model: input.model,
     modelReasoningEffort: input.thinking as ModelReasoningEffort | undefined,

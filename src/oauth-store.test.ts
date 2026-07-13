@@ -44,6 +44,10 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 1, name: "workspace-state" },
       { version: 2, name: "oauth-state" },
       { version: 3, name: "local-agent-sessions" },
+      { version: 4, name: "local-agent-execution-policy" },
+      { version: 5, name: "local-agent-run-lifecycle" },
+      { version: 6, name: "durable-workflow-state" },
+      { version: 7, name: "workflow-control-plane" },
     ]);
   } finally {
     database.close();

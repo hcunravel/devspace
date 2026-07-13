@@ -5,11 +5,13 @@ import {
   LOCAL_AGENT_PROVIDERS,
   type LocalAgentProvider,
 } from "./local-agent-profiles.js";
+import { supportedExecutionPolicies, type LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 
 export interface LocalAgentProviderAvailability {
   name: LocalAgentProvider;
   available: boolean;
   reason?: string;
+  supportedExecutionPolicies: readonly LocalAgentExecutionPolicy[];
 }
 
 export function getLocalAgentProviderAvailabilitySnapshot(
@@ -72,12 +74,13 @@ function packageAvailability(
 ): LocalAgentProviderAvailability {
   try {
     import.meta.resolve(packageName);
-    return { name: provider, available: true };
+    return { name: provider, available: true, supportedExecutionPolicies: supportedExecutionPolicies(provider) };
   } catch {
     return {
       name: provider,
       available: false,
       reason: `${packageName} package not found`,
+      supportedExecutionPolicies: supportedExecutionPolicies(provider),
     };
   }
 }
@@ -93,10 +96,11 @@ function commandAvailability(
       name: provider,
       available: false,
       reason: `${command} executable not found`,
+      supportedExecutionPolicies: supportedExecutionPolicies(provider),
     };
   }
 
-  return { name: provider, available: true };
+  return { name: provider, available: true, supportedExecutionPolicies: supportedExecutionPolicies(provider) };
 }
 
 function resolveCommand(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {

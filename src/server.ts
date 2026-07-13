@@ -47,10 +47,8 @@ import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import {
   isLocalAgentProvider,
-  loadLocalAgentProfiles,
   summarizeLocalAgentProfile,
   type LocalAgentProvider,
-  type LocalAgentProfile,
 } from "./local-agent-profiles.js";
 import {
   assertLocalAgentProviderAvailable,
@@ -58,7 +56,6 @@ import {
   getLocalAgentProviderAvailabilitySnapshot,
   type LocalAgentProviderAvailability,
 } from "./local-agent-availability.js";
-import { runLocalAgentProvider } from "./local-agent-adapters.js";
 import {
   formatAvailableLocalAgentTargets,
   resolveLocalAgentTarget,
@@ -67,7 +64,11 @@ import {
   createLocalAgentStore,
   type LocalAgentRecord,
 } from "./local-agent-store.js";
-import type { LocalAgentRunResult } from "./local-agent-runtime.js";
+import { LocalAgentSessionRunner } from "./local-agent-session-runner.js";
+import type { LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
+import { activateSkill } from "./skill-activation.js";
+import { assertToolCatalogValid, TOOL_NAMES } from "./tool-catalog.js";
+import { WorkflowControlPlane, type CheckpointSummary } from "./workflow-control-plane.js";
 import {
   buildSubagentTaskPrompt,
   resolveSubagentTask,
@@ -199,14 +200,14 @@ function toolWidgetDescriptorMeta(
 }
 
 const toolNames = {
-  openWorkspace: "open_workspace",
-  read: "read",
-  write: "write",
-  edit: "edit",
-  grep: "grep",
-  glob: "glob",
-  ls: "ls",
-  shell: "bash",
+  openWorkspace: TOOL_NAMES.workspace.open,
+  read: TOOL_NAMES.direct.read,
+  write: TOOL_NAMES.direct.write,
+  edit: TOOL_NAMES.direct.edit,
+  grep: TOOL_NAMES.direct.grep,
+  glob: TOOL_NAMES.direct.glob,
+  ls: TOOL_NAMES.direct.ls,
+  shell: TOOL_NAMES.direct.shell,
 } as const;
 
 interface ToolLogFields {
@@ -227,7 +228,7 @@ function serverInstructions(config: ServerConfig): string {
   }
 
   if (config.toolMode === "codex" && !config.readOnlyLab) {
-    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
+    return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per folder and reuse its workspaceId. For non-trivial design or implementation, call prepare_work with the user's natural-language result; keep Product Line, Task, Session, and Skill details internal unless clarification is required. Use ${toolNames.read} for reads, apply_patch for file changes, and exec_command for checks. Follow applicable project instructions.`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -235,7 +236,7 @@ function serverInstructions(config: ServerConfig): string {
     : `Prefer ${toolNames.read}, ${toolNames.grep}, ${toolNames.glob}, and ${toolNames.ls} for file inspection. `;
 
   const skills = config.skillsEnabled
-    ? `When ${toolNames.openWorkspace} returns available skills and a task matches a skill, use ${toolNames.read} to read that skill's path before proceeding. Skill paths may be outside the workspace, but ${toolNames.read} only permits advertised SKILL.md files and files under already-loaded skill directories. `
+    ? "Skills are optional internal execution knowledge. Load one silently only when the process materially affects safety or quality, or when the user explicitly names it; never require the user to choose a Skill. "
     : "";
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
@@ -245,7 +246,7 @@ function serverInstructions(config: ServerConfig): string {
       ? " After creating, editing, or overwriting files, call show_changes once after the related file changes are complete so the user can see the aggregate diff."
       : "";
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChanges}`;
+  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. For non-trivial design or implementation, call prepare_work with the user's natural-language result. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}.${showChanges}`;
 }
 function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   return {
@@ -277,6 +278,7 @@ const workspaceLocalAgentProviderOutputSchema = z.object({
   name: z.string(),
   available: z.boolean(),
   reason: z.string().optional(),
+  supportedExecutionPolicies: z.array(z.string()),
 });
 
 const workspaceLocalAgentOutputSchema = z.object({
@@ -285,6 +287,7 @@ const workspaceLocalAgentOutputSchema = z.object({
   provider: z.string(),
   model: z.string().optional(),
   thinking: z.string().optional(),
+  executionPolicy: z.string(),
   providerAvailable: z.boolean().optional(),
   providerUnavailableReason: z.string().optional(),
 });
@@ -301,8 +304,8 @@ const workspaceCapabilitiesOutputSchema = z.object({
   delegation: z.object({
     tools: z.array(z.string()),
     providersEnabled: z.boolean(),
-    explicitOnly: z.literal(true),
-    automatic: z.literal(false),
+    explicitOnly: z.literal(false),
+    automatic: z.literal(true),
   }),
   safetyBoundaries: z.array(z.string()),
 });
@@ -350,15 +353,17 @@ function formatVisibleAgent(agent: {
   provider: string;
   model?: string;
   thinking?: string;
+  executionPolicy: string;
   providerAvailable?: boolean;
   providerUnavailableReason?: string;
 }): string {
   const model = agent.model ? `, model ${agent.model}` : "";
   const thinking = agent.thinking ? `, thinking ${agent.thinking}` : "";
+  const access = `, access ${agent.executionPolicy}`;
   const availability = agent.providerAvailable === false
     ? `, unavailable: ${agent.providerUnavailableReason ?? "provider unavailable"}`
     : "";
-  return `${agent.name} (${agent.provider}${model}${thinking}${availability})`;
+  return `${agent.name} (${agent.provider}${model}${thinking}${access}${availability})`;
 }
 
 function formatUnavailableAgentProvider(provider: LocalAgentProviderAvailability): string {
@@ -367,78 +372,11 @@ function formatUnavailableAgentProvider(provider: LocalAgentProviderAvailability
 
 function formatLocalAgentLine(agent: Pick<
   LocalAgentRecord,
-  "id" | "status" | "profileName" | "provider" | "model" | "thinking"
+  "id" | "status" | "profileName" | "provider" | "model" | "thinking" | "executionPolicy"
 >): string {
   const model = agent.model ? ` ${agent.model}` : "";
   const thinking = agent.thinking ? ` thinking=${agent.thinking}` : "";
-  return `${agent.id} ${agent.status} ${agent.profileName} ${agent.provider}${model}${thinking}`;
-}
-
-async function runLocalAgentProfile(
-  profile: LocalAgentProfile,
-  record: LocalAgentRecord,
-  prompt: string,
-): Promise<LocalAgentRunResult> {
-  const body = profile.body.trim();
-  const fullPrompt = body ? `${body}\n\nTask:\n${prompt}` : prompt;
-  return runLocalAgentProvider(profile.provider, {
-    prompt: fullPrompt,
-    workspace: record.workspaceRoot,
-    providerSessionId: record.providerSessionId,
-    writeMode: "allowed",
-    model: record.model ?? profile.model,
-    thinking: record.thinking ?? profile.thinking,
-  });
-}
-
-async function runRawLocalAgentProvider(
-  record: LocalAgentRecord,
-  prompt: string,
-): Promise<LocalAgentRunResult> {
-  if (record.profileName !== record.provider || !isLocalAgentProvider(record.provider)) {
-    throw new Error(`Subagent profile not found: ${record.profileName}`);
-  }
-
-  return runLocalAgentProvider(record.provider, {
-    prompt,
-    workspace: record.workspaceRoot,
-    providerSessionId: record.providerSessionId,
-    writeMode: "allowed",
-    model: record.model,
-    thinking: record.thinking,
-  });
-}
-
-function runSubagentTaskInBackground(config: ServerConfig, agentId: string, prompt: string): void {
-  void (async () => {
-    const store = createLocalAgentStore(config);
-    try {
-      const record = store.get(agentId);
-      if (!record) throw new Error(`Unknown subagent id: ${agentId}`);
-      store.update(record.id, { status: "running", error: undefined });
-      const profiles = await loadLocalAgentProfiles(config, record.workspaceRoot);
-      const profile = profiles.find((candidate) => candidate.name === record.profileName);
-      const result = profile
-        ? await runLocalAgentProfile(profile, record, prompt)
-        : await runRawLocalAgentProvider(record, prompt);
-      store.update(record.id, {
-        providerSessionId: result.providerSessionId ?? undefined,
-        status: "idle",
-        latestResponse: result.finalResponse,
-        error: undefined,
-      });
-    } catch (error) {
-      const record = store.get(agentId);
-      if (record) {
-        store.update(record.id, {
-          status: "error",
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    } finally {
-      store.close();
-    }
-  })();
+  return `${agent.id} ${agent.status} ${agent.profileName} ${agent.provider}${model}${thinking} access=${agent.executionPolicy}`;
 }
 
 function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
@@ -493,79 +431,6 @@ function textSummary(content: ToolContent[]): {
     lines: text.length === 0 ? 0 : text.split("\n").length,
     characters: text.length,
   };
-}
-
-function findWorkspaceSkill(workspace: ReturnType<WorkspaceRegistry["getWorkspace"]>, skillName: string) {
-  const normalized = skillName.trim().toLowerCase();
-  return workspace.skills.find((skill) => skill.name.toLowerCase() === normalized);
-}
-
-function recommendedSkillFirstAction(skillName: string, topic: string): string {
-  switch (skillName) {
-    case "grill-me":
-      return `Ask the first question about the user's desired outcome for ${topic}. Provide your recommended answer with the question.`;
-    case "diagnose":
-      return `Start with a read-only reproduction/evidence question for ${topic}. If the codebase can answer it, inspect relevant files before asking.`;
-    case "zoom-out":
-      return `Give a concise high-level framing for ${topic}, then identify the first concrete question needed to reduce ambiguity.`;
-    default:
-      return `Begin applying the ${skillName} skill to ${topic}.`;
-  }
-}
-
-function skillConstraints(skillName: string): string[] {
-  switch (skillName) {
-    case "grill-me":
-      return [
-        "Ask one question at a time.",
-        "Provide a recommended answer for every question.",
-        "Do not implement changes.",
-        "Do not write files.",
-        "Inspect the codebase instead of asking when the answer is discoverable locally.",
-      ];
-    case "diagnose":
-      return [
-        "Read-only diagnosis only.",
-        "Collect evidence before proposing a cause.",
-        "Do not edit, write, install dependencies, manage services, or change runtime config.",
-        "End with root cause, evidence, impact, and a Codex-ready fix prompt.",
-      ];
-    case "zoom-out":
-      return [
-        "Read-only analysis only.",
-        "Prefer codebase evidence when available.",
-        "Explain system shape, tradeoffs, and next decision points.",
-        "Do not implement changes.",
-      ];
-    default:
-      return [
-        "Follow the skill instructions.",
-        "Do not write files unless the user explicitly asks and the active DevSpace mode permits it.",
-      ];
-  }
-}
-
-function skillActivationText(input: {
-  skillName: string;
-  skillPath: string;
-  instructions: string;
-  topic: string;
-}): string {
-  const constraints = skillConstraints(input.skillName);
-  return [
-    `Activated skill: ${input.skillName}`,
-    `Skill path: ${input.skillPath}`,
-    `Topic: ${input.topic}`,
-    "",
-    "Skill instructions:",
-    input.instructions.trim(),
-    "",
-    "Execution constraints:",
-    ...constraints.map((constraint) => `- ${constraint}`),
-    "",
-    "Recommended first action:",
-    recommendedSkillFirstAction(input.skillName, input.topic),
-  ].join("\n");
 }
 
 function contentLineCount(content: string): number {
@@ -767,13 +632,14 @@ function registerCodexProcessTools(
 ): void {
   registerAppTool(
     server,
-    "exec_command",
+    TOOL_NAMES.direct.execCommand,
     {
       title: "Execute command",
       description:
         "Run a command inside an open workspace. Returns its result when it exits during the yield window, otherwise returns a sessionId for write_stdin. Use this for file inspection, tests, builds, package scripts, and long-running processes. Call open_workspace first and pass workspaceId.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
         cmd: z.string().min(1).describe("Shell command to execute."),
         tty: z
           .boolean()
@@ -804,8 +670,9 @@ function registerCodexProcessTools(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
+    async ({ workspaceId, workSessionId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
       const startedAt = performance.now();
+      authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
       const snapshot = await processSessions.start({
@@ -842,13 +709,14 @@ function registerCodexProcessTools(
 
   registerAppTool(
     server,
-    "write_stdin",
+    TOOL_NAMES.direct.writeStdin,
     {
       title: "Write to process",
       description:
         "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier used to start the process."),
+        workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
         sessionId: z.number().describe("Process session identifier returned by exec_command."),
         chars: z.string().optional().describe("Characters to write. Omit or pass an empty string to poll."),
         columns: z.number().int().min(1).max(1_000).optional().describe("Resize a PTY to this width."),
@@ -872,8 +740,9 @@ function registerCodexProcessTools(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens }) => {
+    async ({ workspaceId, workSessionId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens }) => {
       const startedAt = performance.now();
+      authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       workspaces.getWorkspace(workspaceId);
       const snapshot = await processSessions.write({
         workspaceId,
@@ -903,6 +772,143 @@ function registerCodexProcessTools(
   );
 }
 
+function registerWorkflowControlPlaneTools(
+  server: McpServer,
+  config: ServerConfig,
+  workspaces: WorkspaceRegistry,
+): void {
+  const readMeta = { ...toolWidgetDescriptorMeta(config, "read"), annotations: { readOnlyHint: true } };
+  const writeMeta = { ...toolWidgetDescriptorMeta(config, "workspace"), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } };
+  const outputSchema = resultOutputSchema({ data: z.unknown() });
+  const checkpointFields = {
+    completed: z.array(z.string()).optional(), decisions: z.array(z.string()).optional(), remaining: z.array(z.string()).optional(),
+    risks: z.array(z.string()).optional(), blockers: z.array(z.string()).optional(), nextStep: z.string().optional(),
+  };
+
+  registerAppTool(server, TOOL_NAMES.workflow.prepareWork, {
+    title: "Prepare work",
+    description: "Zero-ceremony workflow entry. Given the user's natural-language request, silently match or resume the unique unfinished Task, create a draft under an existing active Product Line, or return a concise ambiguity/new-direction confirmation. Use this after open_workspace before non-trivial design or implementation. Do not expose internal IDs unless troubleshooting or the user asks.",
+    inputSchema: {
+      workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+      request: z.string().min(1).describe("The user's natural-language request, without rewriting it as a procedural workflow."),
+      intent: z.enum(["discuss", "design", "implement"]).describe("Discuss never creates a Task; design may save a draft without a Writer; implement may create or resume a Task and acquire the Writer."),
+      result: z.string().optional().describe("Concise user-visible result when it is clearer than the raw request."),
+      boundaries: z.array(z.string()).default([]).describe("Only the one or two constraints that prevent real problems."),
+      verification: z.array(z.string()).default([]).describe("Observable final checks that establish engineering completion."),
+    },
+    outputSchema, ...writeMeta,
+  }, async ({ workspaceId, ...input }) => {
+    const workspace = workspaces.getWorkspace(workspaceId);
+    return controlResponse(withWorkflowControlPlane(config, (control) => control.prepareWork({ workspaceId, workspaceRoot: workspace.root, ...input })));
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.listProductLines, {
+    title: "List product lines", description: "List durable Product Lines managed by DevSpace.", inputSchema: {}, outputSchema, ...readMeta,
+  }, async () => controlResponse(withWorkflowControlPlane(config, (control) => control.listProductLines())));
+
+  registerAppTool(server, TOOL_NAMES.workflow.createProductLine, {
+    title: "Create product line", description: "Explicitly create a Product Line and optionally bind its default workspace.",
+    inputSchema: { slug: z.string().min(1), name: z.string().min(1), description: z.string().optional(), workspaceId: z.string().optional() }, outputSchema, ...writeMeta,
+  }, async ({ slug, name, description, workspaceId }) => {
+    const workspace = workspaceId ? workspaces.getWorkspace(workspaceId) : undefined;
+    return controlResponse(withWorkflowControlPlane(config, (control) => control.createProductLine({ slug, name, description, workspaceId, workspaceRoot: workspace?.root })));
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.openProductLine, {
+    title: "Open product line", description: "Read a Product Line with its active Goal, Milestone, and shared Plan.",
+    inputSchema: { productLine: z.string().min(1) }, outputSchema, ...readMeta,
+  }, async ({ productLine }) => controlResponse(withWorkflowControlPlane(config, (control) => control.openProductLine(productLine))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.listGoals, {
+    title: "List goals", description: "List current and historical Goals for a Product Line.",
+    inputSchema: { productLineId: z.string().min(1) }, outputSchema, ...readMeta,
+  }, async ({ productLineId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.listGoals(productLineId))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.createMilestone, {
+    title: "Create milestone", description: "Create a user-visible Milestone under a Product Line Goal.",
+    inputSchema: { productLineId: z.string(), goalId: z.string(), title: z.string().min(1), outcome: z.string().min(1), acceptanceCriteria: z.array(z.string()).default([]), status: z.enum(["draft", "active", "blocked", "completed", "archived"]).default("draft") },
+    outputSchema, ...writeMeta,
+  }, async (input) => controlResponse(withWorkflowControlPlane(config, (control) => control.createMilestone(input))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.listMilestones, {
+    title: "List milestones", description: "List Milestones for a Product Line.", inputSchema: { productLineId: z.string() }, outputSchema, ...readMeta,
+  }, async ({ productLineId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.listMilestones(productLineId))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.activateMilestone, {
+    title: "Activate milestone", description: "Make one Milestone active and archive the previously active Milestone using CAS.",
+    inputSchema: { milestoneId: z.string(), expectedRevision: z.number().int().positive() }, outputSchema, ...writeMeta,
+  }, async ({ milestoneId, expectedRevision }) => controlResponse(withWorkflowControlPlane(config, (control) => control.activateMilestone(milestoneId, expectedRevision))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.createTask, {
+    title: "Create task", description: "Create an independently resumable Task under a shared Plan.",
+    inputSchema: { planId: z.string(), title: z.string().min(1), scope: z.array(z.string()).default([]), planStepIds: z.array(z.string()).default([]) }, outputSchema, ...writeMeta,
+  }, async (input) => controlResponse(withWorkflowControlPlane(config, (control) => control.createTask(input))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.listTasks, {
+    title: "List tasks", description: "List Tasks under a shared Plan.", inputSchema: { planId: z.string() }, outputSchema, ...readMeta,
+  }, async ({ planId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.listTasks(planId))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.updateTask, {
+    title: "Update task", description: "Update Task lifecycle state using revision CAS.",
+    inputSchema: { taskId: z.string(), expectedRevision: z.number().int().positive(), status: z.enum(["queued", "active", "blocked", "completed", "archived"]) }, outputSchema, ...writeMeta,
+  }, async ({ taskId, expectedRevision, status }) => controlResponse(withWorkflowControlPlane(config, (control) => control.updateTaskStatus(taskId, expectedRevision, status))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.startWorkSession, {
+    title: "Start work session", description: "Bind a ChatGPT work window to a Task and Workspace. A Task permits one active Writer Session.",
+    inputSchema: { taskId: z.string(), workspaceId: z.string(), mode: z.enum(["read_only", "writer"]).default("writer") }, outputSchema, ...writeMeta,
+  }, async ({ taskId, workspaceId, mode }) => {
+    const workspace = workspaces.getWorkspace(workspaceId);
+    return controlResponse(withWorkflowControlPlane(config, (control) => control.startWorkSession({ taskId, workspaceId, workspaceRoot: workspace.root, mode })));
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.resumeTask, {
+    title: "Resume task", description: "Create a new Writer Session for a handed-off Task and return its deterministic recovery packet.",
+    inputSchema: { taskId: z.string(), workspaceId: z.string() }, outputSchema, ...writeMeta,
+  }, async ({ taskId, workspaceId }) => {
+    const workspace = workspaces.getWorkspace(workspaceId);
+    return controlResponse(withWorkflowControlPlane(config, (control) => control.resumeTask({ taskId, workspaceId, workspaceRoot: workspace.root })));
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.showWorkSession, {
+    title: "Show work session", description: "Read the Product Line, Goal, Milestone, Plan, Task, Session, and latest Checkpoint recovery context.",
+    inputSchema: { workSessionId: z.string() }, outputSchema, ...readMeta,
+  }, async ({ workSessionId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.getSessionContext(workSessionId))));
+
+  for (const [name, title, reason] of [
+    [TOOL_NAMES.workflow.checkpointSession, "Checkpoint session", "checkpoint"],
+    [TOOL_NAMES.workflow.handoffSession, "Handoff session", "handoff"],
+    [TOOL_NAMES.workflow.closeWorkSession, "Close work session", "close"],
+  ] as const) {
+    registerAppTool(server, name, {
+      title, description: `${title} with a deterministic Git snapshot and a compact handoff summary.`,
+      inputSchema: { workSessionId: z.string(), ...checkpointFields }, outputSchema, ...writeMeta,
+    }, async ({ workSessionId, ...summary }) => controlResponse(withWorkflowControlPlane(config, (control) => {
+      if (reason === "handoff") return control.handoffSession(workSessionId, summary as CheckpointSummary);
+      if (reason === "close") return control.closeWorkSession(workSessionId, summary as CheckpointSummary);
+      return control.checkpointSession(workSessionId, summary as CheckpointSummary);
+    })));
+  }
+}
+
+function withWorkflowControlPlane<T>(config: ServerConfig, run: (control: WorkflowControlPlane) => T): T {
+  const control = new WorkflowControlPlane(config.stateDir);
+  try { return run(control); } finally { control.close(); }
+}
+
+function requireWorkspace(workspaces: WorkspaceRegistry, workspaceId: string | undefined) {
+  if (!workspaceId) throw new Error("Pass workSessionId/productLineId/milestoneId, or workspaceId for legacy workflow state.");
+  return workspaces.getWorkspace(workspaceId);
+}
+
+function authorizeWorkspaceWrite(config: ServerConfig, workspaceId: string, workSessionId?: string): void {
+  withWorkflowControlPlane(config, (control) => control.authorizeWorkspaceWrite(workspaceId, workSessionId));
+}
+
+function controlResponse(data: unknown) {
+  const result = JSON.stringify(data, null, 2);
+  return { content: [textBlock(result)], structuredContent: { result, data } };
+}
+
 export function createMcpServer(
   config: ServerConfig,
   workspaces: WorkspaceRegistry,
@@ -910,6 +916,11 @@ export function createMcpServer(
   processSessions: ProcessSessionManager,
   localAgentProviders: LocalAgentProviderAvailability[],
 ): McpServer {
+  assertToolCatalogValid();
+  const localAgentBootId = randomUUID();
+  const localAgentRunner = new LocalAgentSessionRunner(config);
+  localAgentRunner.recoverInterruptedInProcess(localAgentBootId);
+  localAgentRunner.recoverStaleStarting();
   const server = new McpServer(
     {
       name: "devspace",
@@ -922,6 +933,8 @@ export function createMcpServer(
       instructions: serverInstructions(config),
     },
   );
+
+  registerWorkflowControlPlaneTools(server, config, workspaces);
 
   registerAppResource(
     server,
@@ -956,7 +969,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "open_workspace",
+    toolNames.openWorkspace,
     {
       title: "Open workspace",
       description:
@@ -1008,6 +1021,7 @@ export function createMcpServer(
     async ({ path, mode, baseRef }) => {
       const startedAt = performance.now();
       const { workspace, agentsFiles, availableAgentsFiles } = await workspaces.openWorkspace({ path, mode, baseRef });
+      withWorkflowControlPlane(config, (control) => control.migrateLegacyWorkspace(workspace.id, workspace.root));
       if (config.widgets === "changes") {
         void reviewCheckpoints.initializeWorkspace({
           workspaceId: workspace.id,
@@ -1025,10 +1039,13 @@ export function createMcpServer(
       const visibleAgents = workspace.agentProfiles.map((profile) => {
         const summary = summarizeLocalAgentProfile(profile);
         const availability = visibleAgentProviders.find((provider) => provider.name === summary.provider);
+        const policySupported = availability?.supportedExecutionPolicies.includes(summary.executionPolicy);
         return {
           ...summary,
-          providerAvailable: availability?.available,
-          providerUnavailableReason: availability?.reason,
+          providerAvailable: availability ? availability.available && policySupported === true : undefined,
+          providerUnavailableReason: availability?.available && !policySupported
+            ? `${summary.provider} cannot enforce ${summary.executionPolicy}`
+            : availability?.reason,
         };
       });
       const loadedAgentsFiles = agentsFiles.map((file) => ({
@@ -1041,9 +1058,7 @@ export function createMcpServer(
       const capabilities = unifiedWorkspaceCapabilities(config);
       const instruction = config.readOnlyLab
         ? unifiedWorkspaceInstruction(config)
-        : config.skillsEnabled
-        ? "Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
-        : "Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file.";
+        : "Reuse this workspaceId. Follow applicable project instructions. For non-trivial design or implementation, call prepare_work with the user's natural-language result; keep workflow entities, IDs, and Skills internal. Load a Skill only when explicitly requested or when its process materially affects safety or quality.";
       const resultContent: ToolContent[] = [
         {
           type: "text" as const,
@@ -1057,9 +1072,6 @@ export function createMcpServer(
             availableAgentsFileOutputs.length > 0
               ? `Available nested instructions: ${availableAgentsFileOutputs.map((file) => file.path).join(", ")}`
               : undefined,
-            visibleSkills.length > 0
-              ? `Available skills: ${visibleSkills.map((skill) => skill.name).join(", ")}`
-              : undefined,
             visibleAgentProviders.some((provider) => provider.available)
               ? `Available subagent providers: ${visibleAgentProviders.filter((provider) => provider.available).map((provider) => provider.name).join(", ")}`
               : undefined,
@@ -1069,12 +1081,9 @@ export function createMcpServer(
             visibleAgents.length > 0
               ? `Available subagent profiles: ${visibleAgents.map(formatVisibleAgent).join(", ")}`
               : undefined,
-            `Direct tools: ${capabilities.directTools.join(", ")}`,
-            `Workflow tools: ${capabilities.workflowTools.join(", ")}`,
-            `Execution modes: ${capabilities.executionModes.map((mode) => mode.name).join(", ")}`,
             capabilities.delegation.providersEnabled
-              ? "Delegation: explicit only; configured providers are available but never started automatically."
-              : "Delegation: explicit only; no subagent providers are enabled.",
+              ? "Delegation is available under the current Task authority and safety gates."
+              : undefined,
             instruction,
           ].filter(Boolean).join("\n"),
         },
@@ -1134,7 +1143,7 @@ export function createMcpServer(
           "Read a file inside an open workspace. Use this for file inspection instead of shell commands like cat or sed. Call open_workspace first and pass workspaceId.",
           "Use this tool to inspect relevant AGENTS.md or CLAUDE.md files listed by open_workspace before working in nested directories.",
           config.skillsEnabled
-            ? "If available skills were returned and a task matches one, read that skill's path before proceeding. Skill paths may be outside the workspace; only advertised SKILL.md files and files under already-loaded skill directories are readable."
+            ? "Skill files may be read outside the workspace only when the user explicitly requests one or its process materially affects safety or quality; Skill selection remains an internal implementation detail."
             : "",
         ]
           .filter(Boolean)
@@ -1223,7 +1232,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "run_skill",
+    TOOL_NAMES.workflow.runSkill,
     {
       title: "Run skill",
       description:
@@ -1254,10 +1263,16 @@ export function createMcpServer(
     async ({ workspaceId, skill: skillName, topic }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
-      const skill = findWorkspaceSkill(workspace, skillName);
+      const activation = activateSkill({
+        workspaceRoot: workspace.root,
+        skills: workspace.skills,
+        nameOrAlias: skillName,
+        topic,
+      });
 
-      if (!skill) {
-        const available = workspace.skills.map((item) => item.name).sort().join(", ");
+      if (!activation) {
+        const available = searchWorkflowSkills({ workspaceRoot: workspace.root, skills: workspace.skills, limit: 100 })
+          .map((item) => item.name).join(", ");
         const content = [textBlock(`Unknown skill: ${skillName}\nAvailable skills: ${available || "none"}`)];
         logFailedToolResponse(config, {
           tool: "run_skill",
@@ -1273,18 +1288,11 @@ export function createMcpServer(
         };
       }
 
-      const instructions = readFileSync(skill.filePath, "utf8");
-      const formattedPath = formatPathForPrompt(skill.filePath);
-      const constraints = skillConstraints(skill.name);
-      const recommendedFirstAction = recommendedSkillFirstAction(skill.name, topic);
-      const result = skillActivationText({
-        skillName: skill.name,
-        skillPath: formattedPath,
-        instructions,
-        topic,
-      });
+      const { skill, instructions, constraints, recommendedFirstAction } = activation;
+      const formattedPath = skill.path;
+      const result = activation.text;
       const content = [textBlock(result)];
-      workspaces.markSkillActivated(workspace, skill);
+      if (skill.loadedSkill) workspaces.markSkillActivated(workspace, skill.loadedSkill);
       logToolCall(config, {
         tool: "run_skill",
         workspaceId,
@@ -1321,7 +1329,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "search_skills",
+    TOOL_NAMES.workflow.searchSkills,
     {
       title: "Search skills",
       description:
@@ -1391,7 +1399,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "resolve_skill",
+    TOOL_NAMES.workflow.resolveSkill,
     {
       title: "Resolve skill",
       description:
@@ -1479,12 +1487,14 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "get_plan",
+    TOOL_NAMES.workflow.getPlan,
     {
       title: "Get plan",
       description: "Read the current durable workflow plan for this workspace.",
       inputSchema: {
-        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workspaceId: z.string().optional().describe("Legacy workspace-scoped lookup."),
+        workSessionId: z.string().optional().describe("Preferred Work Session context."),
+        milestoneId: z.string().optional().describe("Direct Milestone lookup when no Session exists."),
       },
       outputSchema: resultOutputSchema({
         plan: z.unknown().optional(),
@@ -1492,14 +1502,17 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "read"),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspaceId }) => {
+    async ({ workspaceId, workSessionId, milestoneId }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const plan = await getWorkflowPlan(config.stateDir, workspace.root);
+      const plan = workSessionId
+        ? withWorkflowControlPlane(config, (control) => control.getSessionContext(workSessionId).plan)
+        : milestoneId
+          ? withWorkflowControlPlane(config, (control) => control.getPlanByMilestone(milestoneId))
+          : await getWorkflowPlan(config.stateDir, requireWorkspace(workspaces, workspaceId).root);
       const result = formatPlan(plan);
       logToolCall(config, {
         tool: "get_plan",
-        workspaceId,
+        workspaceId: workspaceId ?? workSessionId ?? milestoneId,
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
@@ -1513,13 +1526,15 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "update_plan",
+    TOOL_NAMES.workflow.updatePlan,
     {
       title: "Update plan",
       description:
         "Create or update the durable workflow plan. Reload get_plan first and pass expectedRevision to avoid overwriting another agent's plan.",
       inputSchema: {
-        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workspaceId: z.string().optional().describe("Legacy workspace-scoped update."),
+        workSessionId: z.string().optional().describe("Preferred active Writer Session context."),
+        milestoneId: z.string().optional().describe("Direct Milestone update when bootstrapping a Plan."),
         expectedRevision: z.number().int().min(0).describe("Current plan revision, or 0 when no plan exists."),
         title: z.string().min(1),
         summary: z.string().optional(),
@@ -1529,6 +1544,7 @@ export function createMcpServer(
         risks: z.array(z.string()).default([]),
         status: z.enum(["draft", "active", "completed", "archived"]).default("active"),
         steps: z.array(z.object({
+          stepId: z.string().optional(),
           step: z.string().min(1),
           status: z.enum(["pending", "in_progress", "blocked", "completed", "skipped"]),
           note: z.string().optional(),
@@ -1540,14 +1556,25 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "workspace"),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, workSessionId, milestoneId, ...input }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const plan = await updateWorkflowPlan(config.stateDir, workspace.root, input);
+      const plan = workSessionId
+        ? withWorkflowControlPlane(config, (control) => {
+            const context = control.getSessionContext(workSessionId);
+            control.assertWriter(workSessionId, context.session.workspaceId);
+            const { expectedRevision, ...planInput } = input;
+            return control.putPlan(context.milestone.id, expectedRevision, planInput);
+          })
+        : milestoneId
+          ? withWorkflowControlPlane(config, (control) => {
+              const { expectedRevision, ...planInput } = input;
+              return control.putPlan(milestoneId, expectedRevision, planInput);
+            })
+          : await updateWorkflowPlan(config.stateDir, requireWorkspace(workspaces, workspaceId).root, input);
       const result = formatPlan(plan);
       logToolCall(config, {
         tool: "update_plan",
-        workspaceId,
+        workspaceId: workspaceId ?? workSessionId ?? milestoneId,
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
@@ -1561,12 +1588,14 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "get_goal",
+    TOOL_NAMES.workflow.getGoal,
     {
       title: "Get goal",
       description: "Read the current durable workflow goal for this workspace.",
       inputSchema: {
-        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workspaceId: z.string().optional().describe("Legacy workspace-scoped lookup."),
+        workSessionId: z.string().optional().describe("Preferred Work Session context."),
+        productLineId: z.string().optional().describe("Product Line whose active Goal should be returned."),
       },
       outputSchema: resultOutputSchema({
         goal: z.unknown().optional(),
@@ -1574,14 +1603,17 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "read"),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspaceId }) => {
+    async ({ workspaceId, workSessionId, productLineId }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const goal = await getWorkflowGoal(config.stateDir, workspace.root);
+      const goal = workSessionId
+        ? withWorkflowControlPlane(config, (control) => control.getSessionContext(workSessionId).goal)
+        : productLineId
+          ? withWorkflowControlPlane(config, (control) => control.openProductLine(productLineId).goal)
+          : await getWorkflowGoal(config.stateDir, requireWorkspace(workspaces, workspaceId).root);
       const result = formatGoal(goal);
       logToolCall(config, {
         tool: "get_goal",
-        workspaceId,
+        workspaceId: workspaceId ?? workSessionId ?? productLineId,
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
@@ -1595,12 +1627,13 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "create_goal",
+    TOOL_NAMES.workflow.createGoal,
     {
       title: "Create goal",
       description: "Create a durable workflow goal when no active goal exists.",
       inputSchema: {
-        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workspaceId: z.string().optional().describe("Legacy workspace-scoped creation."),
+        productLineId: z.string().optional().describe("Preferred Product Line owner."),
         objective: z.string().min(1),
         scopeIn: z.array(z.string()).default([]),
         scopeOut: z.array(z.string()).default([]),
@@ -1616,14 +1649,15 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "workspace"),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, productLineId, ...input }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const goal = await createWorkflowGoal(config.stateDir, workspace.root, input);
+      const goal = productLineId
+        ? withWorkflowControlPlane(config, (control) => control.createGoal(productLineId, { ...input, status: input.status ?? "active" }))
+        : await createWorkflowGoal(config.stateDir, requireWorkspace(workspaces, workspaceId).root, input);
       const result = formatGoal(goal);
       logToolCall(config, {
         tool: "create_goal",
-        workspaceId,
+        workspaceId: workspaceId ?? productLineId,
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
@@ -1637,13 +1671,14 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "update_goal",
+    TOOL_NAMES.workflow.updateGoal,
     {
       title: "Update goal",
       description:
         "Update the current durable workflow goal. Reload get_goal first and pass expectedRevision to avoid overwriting another agent's goal.",
       inputSchema: {
-        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workspaceId: z.string().optional().describe("Legacy workspace-scoped update."),
+        goalId: z.string().optional().describe("Preferred Product Line Goal identifier."),
         expectedRevision: z.number().int().min(1),
         objective: z.string().min(1).optional(),
         scopeIn: z.array(z.string()).optional(),
@@ -1660,14 +1695,18 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "workspace"),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, goalId, ...input }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const goal = await updateWorkflowGoal(config.stateDir, workspace.root, input);
+      const goal = goalId
+        ? withWorkflowControlPlane(config, (control) => {
+            const { expectedRevision, ...changes } = input;
+            return control.updateGoal(goalId, expectedRevision, changes);
+          })
+        : await updateWorkflowGoal(config.stateDir, requireWorkspace(workspaces, workspaceId).root, input);
       const result = formatGoal(goal);
       logToolCall(config, {
         tool: "update_goal",
-        workspaceId,
+        workspaceId: workspaceId ?? goalId,
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
@@ -1681,7 +1720,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "write_workflow_report",
+    TOOL_NAMES.workflow.writeReport,
     {
       title: "Write workflow report",
       description:
@@ -1730,7 +1769,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "create_acceptance_report",
+    TOOL_NAMES.workflow.createAcceptance,
     {
       title: "Create acceptance report",
       description:
@@ -1824,13 +1863,14 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "commit_accepted_task",
+    TOOL_NAMES.workflow.commitAccepted,
     {
       title: "Commit accepted task",
       description:
         "Preview or create a narrow Git commit for files covered by a PASS acceptance report. Always call with confirm=false first, show the preview to the user, then call with confirm=true only after explicit user confirmation. Never pushes.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required for a confirmed commit when a workflow Writer owns this Workspace."),
         acceptance: z.string().default("latest").describe("Acceptance report path/filename under reports/devspace-workflow/acceptance, or latest."),
         files: z.array(z.string()).optional().describe("Exact accepted files. Usually omitted when the report has an Accepted Files section; required for legacy reports."),
         message: z.string().min(1).max(200).describe("Single-line Git commit message."),
@@ -1848,8 +1888,9 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ workspaceId, acceptance, files, message, confirm }) => {
+    async ({ workspaceId, workSessionId, acceptance, files, message, confirm }) => {
       const startedAt = performance.now();
+      if (confirm) authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       const commit = await commitAcceptedTask({
         workspaceRoot: workspace.root,
@@ -1881,13 +1922,14 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "create_codex_task",
+    TOOL_NAMES.workflow.createCodexTask,
     {
       title: "Create Codex task",
       description:
         "Create a Codex-ready task under reports/devspace-workflow/codex-task/. If multiple source reports exist and source is omitted, ask the user which source to use.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required for write-capable delegation when a workflow Writer owns this Workspace."),
         source: z.string().optional().describe("Optional source report path or filename under reports/devspace-workflow/{grill,diagnose,plan}."),
         topic: z.string().optional().describe("Optional task topic used for title, routing, and filename."),
         codexTaskMarkdown: z.string().optional().describe("Optional complete ## Codex Task markdown. If omitted, one is derived from the source report."),
@@ -1964,7 +2006,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "check_codex_quota",
+    TOOL_NAMES.delegation.checkQuota,
     {
       title: "Check Codex quota",
       description:
@@ -2017,7 +2059,7 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "list_subagents",
+    TOOL_NAMES.delegation.list,
     {
       title: "List subagents",
       description:
@@ -2033,6 +2075,7 @@ export function createMcpServer(
           provider: z.string(),
           model: z.string().optional(),
           thinking: z.string().optional(),
+          executionPolicy: z.string(),
           updatedAt: z.string(),
         })),
       }),
@@ -2052,6 +2095,7 @@ export function createMcpServer(
           provider: agent.provider,
           model: agent.model,
           thinking: agent.thinking,
+          executionPolicy: agent.executionPolicy,
           updatedAt: agent.updatedAt,
         }));
         const result = visibleAgents.length > 0
@@ -2076,18 +2120,20 @@ export function createMcpServer(
 
   registerAppTool(
     server,
-    "run_subagent_task",
+    TOOL_NAMES.delegation.run,
     {
       title: "Run subagent task",
       description:
         "Start a local subagent, usually codex-worker, on a Codex task file using natural-language inputs. Defaults to the latest reports/devspace-workflow/codex-task/*.md and auto-applies that task's recommended model/effort unless overridden. Codex runs receive a live quota preflight and do not start on CAUTION, BLOCKED, or unavailable results without explicit allowQuotaRisk approval.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required for write-capable delegation when a workflow Writer owns this Workspace."),
         agent: z.string().default("codex-worker").describe("Subagent profile, provider, or existing agent id. Defaults to codex-worker."),
         task: z.string().default("latest").describe("Codex task path/filename under reports/devspace-workflow/codex-task, or latest."),
         prompt: z.string().optional().describe("Optional extra natural-language instruction to append to the task prompt."),
         model: z.string().optional().describe("Optional model override, for example gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, or a supported fallback model. Defaults to the task routing or profile."),
         thinking: z.string().optional().describe("Optional thinking override, for example low, medium, high, xhigh, max, or ultra when supported by the selected model. Defaults to the task routing or profile."),
+        executionPolicy: z.enum(["read_only", "workspace_write", "full_access"]).optional().describe("Optional execution-policy override. Defaults to the profile or the existing session. Unsupported provider-policy combinations fail closed."),
         allowQuotaRisk: z.boolean().default(false).describe("Explicit user-approved override for CAUTION, BLOCKED, or unavailable Codex quota preflight results."),
       },
       outputSchema: resultOutputSchema({
@@ -2097,6 +2143,7 @@ export function createMcpServer(
         provider: z.string(),
         model: z.string().optional(),
         thinking: z.string().optional(),
+        executionPolicy: z.string(),
         taskPath: z.string(),
         taskRelativePath: z.string(),
         quotaAssessment: z.unknown().optional(),
@@ -2104,7 +2151,7 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async ({ workspaceId, agent, task, prompt, model, thinking, allowQuotaRisk }) => {
+    async ({ workspaceId, workSessionId, agent, task, prompt, model, thinking, executionPolicy, allowQuotaRisk }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const resolvedTask = await resolveSubagentTask({
@@ -2116,13 +2163,14 @@ export function createMcpServer(
         extraPrompt: prompt,
       });
       const store = createLocalAgentStore(config);
-
+      let provider: LocalAgentProvider;
+      let effectiveModel: string | undefined;
+      let effectiveThinking: string | undefined;
+      let effectivePolicy: LocalAgentExecutionPolicy;
+      let quotaAssessment: CodexQuotaAssessment | undefined;
       try {
         const existing = store.get(agent);
         let target: ReturnType<typeof resolveLocalAgentTarget>;
-        let provider: LocalAgentProvider;
-        let effectiveModel: string | undefined;
-        let effectiveThinking: string | undefined;
 
         if (existing) {
           if (!isLocalAgentProvider(existing.provider)) {
@@ -2131,6 +2179,7 @@ export function createMcpServer(
           provider = existing.provider;
           effectiveModel = model ?? resolvedTask.routing.model ?? existing.model;
           effectiveThinking = thinking ?? resolvedTask.routing.thinking ?? existing.thinking;
+          effectivePolicy = executionPolicy ?? existing.executionPolicy;
         } else {
           target = resolveLocalAgentTarget(
             agent,
@@ -2146,10 +2195,10 @@ export function createMcpServer(
           provider = target.provider;
           effectiveModel = target.model;
           effectiveThinking = target.thinking;
+          effectivePolicy = executionPolicy ?? target.executionPolicy;
         }
         assertLocalAgentProviderAvailable(provider);
 
-        let quotaAssessment: CodexQuotaAssessment | undefined;
         if (provider === "codex") {
           quotaAssessment = await checkCodexQuota({
             taskContent: resolvedTask.content,
@@ -2165,66 +2214,69 @@ export function createMcpServer(
           }
         }
 
-        let record: LocalAgentRecord;
-        if (existing) {
-          record = store.update(existing.id, {
-            status: "starting",
-            model: effectiveModel,
-            thinking: effectiveThinking,
-            latestResponse: undefined,
-            error: undefined,
-          });
-        } else {
-          record = store.create({
-            workspaceId,
-            workspaceRoot: workspace.root,
-            profileName: target!.name,
-            provider: target!.provider,
-            model: effectiveModel,
-            thinking: effectiveThinking,
-          });
-        }
-
-        runSubagentTaskInBackground(config, record.id, subagentPrompt);
-        const running = { ...record, status: "running" as const };
-        const result = [
-          `Started subagent: ${formatLocalAgentLine(running)}`,
-          `Task: ${resolvedTask.relativePath}`,
-          quotaAssessment ? `Quota: ${quotaAssessment.verdict}${allowQuotaRisk && quotaAssessment.verdict !== "READY" ? " (explicit override)" : ""}` : undefined,
-          `Show result: show_subagent agentId=${record.id}`,
-        ].filter((line): line is string => line !== undefined).join("\n");
-        logToolCall(config, {
-          tool: "run_subagent_task",
-          workspaceId,
-          path: resolvedTask.relativePath,
-          success: true,
-          durationMs: Math.round(performance.now() - startedAt),
-        });
-
-        return {
-          content: [textBlock(result)],
-          structuredContent: {
-            result,
-            agentId: record.id,
-            status: "running",
-            profileName: record.profileName,
-            provider: record.provider,
-            model: record.model,
-            thinking: record.thinking,
-            taskPath: resolvedTask.path,
-            taskRelativePath: resolvedTask.relativePath,
-            quotaAssessment,
-          },
-        };
       } finally {
         store.close();
       }
+
+      if (effectivePolicy !== "read_only") authorizeWorkspaceWrite(config, workspaceId, workSessionId);
+
+      const record = await localAgentRunner.start({
+        workspaceId,
+        workspaceRoot: workspace.root,
+        target: agent,
+        prompt: subagentPrompt,
+        model: effectiveModel,
+        thinking: effectiveThinking,
+        executionPolicy: effectivePolicy,
+      }, {
+        kind: "in_process",
+        schedule(run) {
+          queueMicrotask(() => {
+            void localAgentRunner.execute({
+              agentId: run.agentId,
+              runId: run.runId,
+              prompt: run.prompt,
+              schedulerKind: "in_process",
+              schedulerHandle: localAgentBootId,
+            });
+          });
+        },
+      });
+      const result = [
+        `Started subagent: ${formatLocalAgentLine(record)}`,
+        `Task: ${resolvedTask.relativePath}`,
+        quotaAssessment ? `Quota: ${quotaAssessment.verdict}${allowQuotaRisk && quotaAssessment.verdict !== "READY" ? " (explicit override)" : ""}` : undefined,
+        `Show result: show_subagent agentId=${record.id}`,
+      ].filter((line): line is string => line !== undefined).join("\n");
+      logToolCall(config, {
+        tool: "run_subagent_task",
+        workspaceId,
+        path: resolvedTask.relativePath,
+        success: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          agentId: record.id,
+          status: record.status,
+          profileName: record.profileName,
+          provider: record.provider,
+          model: record.model,
+          thinking: record.thinking,
+          executionPolicy: record.executionPolicy,
+          taskPath: resolvedTask.path,
+          taskRelativePath: resolvedTask.relativePath,
+          quotaAssessment,
+        },
+      };
     },
   );
 
   registerAppTool(
     server,
-    "show_subagent",
+    TOOL_NAMES.delegation.show,
     {
       title: "Show subagent",
       description:
@@ -2242,6 +2294,7 @@ export function createMcpServer(
           provider: z.string(),
           model: z.string().optional(),
           thinking: z.string().optional(),
+          executionPolicy: z.string(),
           providerSessionId: z.string().optional(),
           updatedAt: z.string(),
         }),
@@ -2274,6 +2327,7 @@ export function createMcpServer(
           provider: record.provider,
           model: record.model,
           thinking: record.thinking,
+          executionPolicy: record.executionPolicy,
           providerSessionId: record.providerSessionId,
           updatedAt: record.updatedAt,
         };
@@ -2322,6 +2376,7 @@ export function createMcpServer(
         workspaceId: z
           .string()
           .describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
         path: z
           .string()
           .describe("File path to write, relative to the workspace root."),
@@ -2331,8 +2386,9 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "write"),
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, workSessionId, ...input }) => {
       const startedAt = performance.now();
+      authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       workspaces.resolvePath(workspace, input.path);
       const response = await writeFileTool(input, {
@@ -2396,6 +2452,7 @@ export function createMcpServer(
         workspaceId: z
           .string()
           .describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
         path: z
           .string()
           .describe("File path to edit, relative to the workspace root."),
@@ -2418,8 +2475,9 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "edit"),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, workSessionId, ...input }) => {
       const startedAt = performance.now();
+      authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       workspaces.resolvePath(workspace, input.path);
       const response = await editFileTool(input, {
@@ -2479,7 +2537,7 @@ export function createMcpServer(
   if (config.toolMode === "codex") {
     registerAppTool(
       server,
-      "apply_patch",
+      TOOL_NAMES.direct.applyPatch,
       {
         title: "Apply patch",
         description:
@@ -2488,6 +2546,7 @@ export function createMcpServer(
           workspaceId: z
             .string()
             .describe("Workspace identifier returned by open_workspace."),
+          workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
           patch: z
             .string()
             .describe("Patch text enclosed by *** Begin Patch and *** End Patch markers."),
@@ -2506,8 +2565,9 @@ export function createMcpServer(
         ...toolWidgetDescriptorMeta(config, "edit"),
         annotations: EDIT_TOOL_ANNOTATIONS,
       },
-      async ({ workspaceId, patch }) => {
+      async ({ workspaceId, workSessionId, patch }) => {
         const startedAt = performance.now();
+        authorizeWorkspaceWrite(config, workspaceId, workSessionId);
         const workspace = workspaces.getWorkspace(workspaceId);
         const applied = await applyPatch(workspace.root, patch);
         const paths = applied.files.map((file) => file.path).join(", ");
@@ -2553,7 +2613,7 @@ export function createMcpServer(
   if (config.widgets === "changes") {
     registerAppTool(
       server,
-      "show_changes",
+      TOOL_NAMES.direct.showChanges,
       {
         title: "Show changes",
         description:
@@ -2838,6 +2898,7 @@ export function createMcpServer(
         workspaceId: z
           .string()
           .describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required when a workflow Writer owns this Workspace."),
         command: z
           .string()
           .describe(
@@ -2860,8 +2921,9 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, workingDirectory, ...input }) => {
+    async ({ workspaceId, workSessionId, workingDirectory, ...input }) => {
       const startedAt = performance.now();
+      authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,

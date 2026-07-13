@@ -4,12 +4,14 @@ import {
   type LocalAgentProfile,
   type LocalAgentProvider,
 } from "./local-agent-profiles.js";
+import { readExecutionPolicy, type LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 
 export interface ParsedLocalAgentRunArgs {
   target: string;
   prompt: string;
   model?: string;
   thinking?: string;
+  executionPolicy?: LocalAgentExecutionPolicy;
 }
 
 export type LocalAgentTarget =
@@ -19,6 +21,7 @@ export type LocalAgentTarget =
       provider: LocalAgentProvider;
       model?: string;
       thinking?: string;
+      executionPolicy: LocalAgentExecutionPolicy;
       profile: LocalAgentProfile;
     }
   | {
@@ -27,6 +30,7 @@ export type LocalAgentTarget =
       provider: LocalAgentProvider;
       model?: string;
       thinking?: string;
+      executionPolicy: LocalAgentExecutionPolicy;
     };
 
 export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs {
@@ -37,6 +41,7 @@ export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs 
 
   let model: string | undefined;
   let thinking: string | undefined;
+  let executionPolicy: LocalAgentExecutionPolicy | undefined;
   const promptParts: string[] = [];
   for (let index = 0; index < rest.length; index += 1) {
     const part = rest[index];
@@ -66,6 +71,17 @@ export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs 
       thinking = value;
       continue;
     }
+    if (part === "--access") {
+      const value = rest[index + 1]?.trim();
+      if (!value) throw new Error("Missing value for --access.");
+      executionPolicy = readExecutionPolicy(value);
+      index += 1;
+      continue;
+    }
+    if (part?.startsWith("--access=")) {
+      executionPolicy = readExecutionPolicy(part.slice("--access=".length).trim());
+      continue;
+    }
     promptParts.push(part ?? "");
   }
 
@@ -74,7 +90,7 @@ export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs 
     throw new Error('Usage: devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] "<prompt>"');
   }
 
-  return { target, prompt, model, thinking };
+  return { target, prompt, model, thinking, executionPolicy };
 }
 
 export function resolveLocalAgentTarget(
@@ -91,6 +107,7 @@ export function resolveLocalAgentTarget(
       provider: profile.provider,
       model: modelOverride ?? profile.model,
       thinking: thinkingOverride ?? profile.thinking,
+      executionPolicy: profile.executionPolicy,
       profile,
     };
   }
@@ -102,6 +119,7 @@ export function resolveLocalAgentTarget(
       provider: target,
       model: modelOverride,
       thinking: thinkingOverride,
+      executionPolicy: "read_only",
     };
   }
 

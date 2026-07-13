@@ -6,13 +6,16 @@ import { createSyntheticSourceInfo, type Skill } from "@earendil-works/pi-coding
 import {
   createAcceptanceReport,
   createCodexTask,
+  createWorkflowGoal,
   getWorkflowPlan,
+  getWorkflowGoal,
   resolveWorkflowSkill,
   searchWorkflowSkills,
   skillInstructions,
   updateWorkflowPlan,
   writeWorkflowReport,
 } from "./workflow-core.js";
+import { workspaceStateKey } from "./workflow-state-store.js";
 
 const root = await mkdtemp(join(tmpdir(), "devspace-workflow-core-test-"));
 const originalHome = process.env.HOME;
@@ -102,6 +105,60 @@ try {
       steps: [{ step: "stale", status: "pending" }],
     }),
     /Plan revision conflict/,
+  );
+
+  const concurrent = await Promise.allSettled([
+    updateWorkflowPlan(stateDir, workspaceRoot, {
+      expectedRevision: 1,
+      title: "Concurrent A",
+      scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active",
+      steps: [{ step: "A", status: "in_progress" }],
+    }),
+    updateWorkflowPlan(stateDir, workspaceRoot, {
+      expectedRevision: 1,
+      title: "Concurrent B",
+      scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active",
+      steps: [{ step: "B", status: "in_progress" }],
+    }),
+  ]);
+  assert.equal(concurrent.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(concurrent.filter((result) => result.status === "rejected").length, 1);
+
+  const planRevision = (await getWorkflowPlan(stateDir, workspaceRoot))!.revision;
+  await Promise.all([
+    updateWorkflowPlan(stateDir, workspaceRoot, {
+      expectedRevision: planRevision,
+      title: "Plan and goal coexist",
+      scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active",
+      steps: [{ step: "Plan", status: "in_progress" }],
+    }),
+    createWorkflowGoal(stateDir, workspaceRoot, {
+      objective: "Durable objective",
+      scopeIn: [], scopeOut: [], successCriteria: ["survives"], verification: [], stopConditions: [],
+    }),
+  ]);
+  assert.equal((await getWorkflowPlan(stateDir, workspaceRoot))?.title, "Plan and goal coexist");
+  assert.equal((await getWorkflowGoal(stateDir, workspaceRoot))?.objective, "Durable objective");
+
+  const legacyStateDir = join(root, "legacy-state");
+  const legacyWorkspace = join(root, "legacy-workspace");
+  await mkdir(join(legacyStateDir, "workflow-core"), { recursive: true });
+  await writeFile(
+    join(legacyStateDir, "workflow-core", `${workspaceStateKey(legacyWorkspace)}.json`),
+    JSON.stringify({ plan: { ...plan, title: "Imported legacy plan" } }),
+  );
+  assert.equal((await getWorkflowPlan(legacyStateDir, legacyWorkspace))?.title, "Imported legacy plan");
+
+  const invalidStateDir = join(root, "invalid-legacy-state");
+  const invalidWorkspace = join(root, "invalid-legacy-workspace");
+  await mkdir(join(invalidStateDir, "workflow-core"), { recursive: true });
+  await writeFile(
+    join(invalidStateDir, "workflow-core", `${workspaceStateKey(invalidWorkspace)}.json`),
+    "{invalid",
+  );
+  await assert.rejects(
+    () => getWorkflowPlan(invalidStateDir, invalidWorkspace),
+    /Invalid legacy workflow state/,
   );
 
   await writeWorkflowReport({

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { createRequire } from "node:module";
 import { stdin as input, stdout as output } from "node:process";
-import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,24 +11,15 @@ import * as prompts from "@clack/prompts";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { satisfies } from "semver";
 import { loadConfig } from "./config.js";
-import { runLocalAgentProvider } from "./local-agent-adapters.js";
 import {
-  isLocalAgentProvider,
-  loadLocalAgentProfiles,
-  type LocalAgentProfile,
-} from "./local-agent-profiles.js";
-import {
-  assertLocalAgentProviderAvailable,
   formatLocalAgentProviderAvailabilitySummary,
   getLocalAgentProviderAvailabilitySnapshot,
 } from "./local-agent-availability.js";
 import {
-  formatAvailableLocalAgentTargets,
   parseLocalAgentRunArgs,
-  resolveLocalAgentTarget,
 } from "./local-agent-targets.js";
 import { createLocalAgentStore, type LocalAgentRecord } from "./local-agent-store.js";
-import type { LocalAgentRunResult } from "./local-agent-runtime.js";
+import { LocalAgentSessionRunner, type ScheduledLocalAgentRun } from "./local-agent-session-runner.js";
 import {
   ensureDevspaceDefaultSkills,
   generateOwnerToken,
@@ -314,7 +305,7 @@ function printHelp(): void {
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
       "  devspace agents ls       List subagent sessions",
-      "  devspace agents run <profile-or-provider-or-id> [--model <model>] <prompt>",
+      "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] [--access <policy>] <prompt>",
       "  devspace agents show <id>",
       "  devspace -v, --version   Print the installed version",
       "",
@@ -368,56 +359,22 @@ async function runAgentsList(): Promise<void> {
 
 async function runAgentsRun(args: string[]): Promise<void> {
   const parsed = parseLocalAgentRunArgs(args);
-
   const config = loadConfig();
   const workspaceRoot = resolveCurrentWorkspaceRoot();
-  const store = createLocalAgentStore(config);
-  const existing = store.get(parsed.target);
-
-  if (existing) {
-    if (!isLocalAgentProvider(existing.provider)) {
-      throw new Error(`Unknown subagent provider for existing session: ${existing.provider}`);
-    }
-    assertLocalAgentProviderAvailable(existing.provider);
-    const promptFile = writeAgentPromptFile(parsed.prompt);
-    store.update(existing.id, {
-      status: "starting",
-      model: parsed.model ?? existing.model,
-      thinking: parsed.thinking ?? existing.thinking,
-      latestResponse: undefined,
-      error: undefined,
-    });
-    spawnAgentWorker(existing.id, promptFile);
-    console.log(formatAgentLine({
-      ...existing,
-      status: "running",
-      model: parsed.model ?? existing.model,
-      thinking: parsed.thinking ?? existing.thinking,
-    }));
-    return;
-  }
-
-  const profiles = await loadLocalAgentProfiles(config, workspaceRoot);
-  const target = resolveLocalAgentTarget(parsed.target, profiles, parsed.model, parsed.thinking);
-  if (!target) {
-    throw new Error(
-      `Unknown subagent profile, provider, or id: ${parsed.target}. Available ${formatAvailableLocalAgentTargets(profiles)}`,
-    );
-  }
-  assertLocalAgentProviderAvailable(target.provider);
-
-  const promptFile = writeAgentPromptFile(parsed.prompt);
-  const record = store.create({
+  const runner = new LocalAgentSessionRunner(config);
+  const record = await runner.start({
     workspaceId: process.env.DEVSPACE_WORKSPACE_ID,
     workspaceRoot,
-    profileName: target.name,
-    provider: target.provider,
-    model: target.model,
-    thinking: target.thinking,
+    target: parsed.target,
+    prompt: parsed.prompt,
+    model: parsed.model,
+    thinking: parsed.thinking,
+    executionPolicy: parsed.executionPolicy,
+  }, {
+    kind: "detached",
+    schedule: spawnAgentWorker,
   });
-
-  spawnAgentWorker(record.id, promptFile);
-  console.log(formatAgentLine({ ...record, status: "running" }));
+  console.log(formatAgentLine(record));
 }
 
 async function runAgentsShow(args: string[]): Promise<void> {
@@ -425,6 +382,9 @@ async function runAgentsShow(args: string[]): Promise<void> {
   if (!id) throw new Error("Usage: devspace agents show <id>");
 
   const config = loadConfig();
+  const runner = new LocalAgentSessionRunner(config);
+  runner.recoverStaleStarting();
+  runner.recoverInterruptedDetached(inspectDetachedWorker);
   const store = createLocalAgentStore(config);
   let record = store.get(id);
   if (!record) throw new Error(`Unknown subagent id: ${id}`);
@@ -449,81 +409,52 @@ async function runAgentsShow(args: string[]): Promise<void> {
   }
 }
 
+function inspectDetachedWorker(record: LocalAgentRecord): "alive" | "dead" | "unknown" {
+  const pid = Number(record.schedulerHandle);
+  if (!Number.isInteger(pid) || pid <= 0 || !record.runId) return "unknown";
+  if (process.platform === "win32") return "unknown";
+  const result = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.status !== 0) return "dead";
+  const command = result.stdout?.trim() ?? "";
+  if (!command) return "dead";
+  return command.includes(record.id) && command.includes(record.runId) ? "alive" : "unknown";
+}
+
 async function runAgentsWorker(args: string[]): Promise<void> {
-  const [id, promptFileFlag, promptFile] = args;
-  if (!id || promptFileFlag !== "--prompt-file" || !promptFile) {
-    throw new Error("Usage: devspace agents __worker <id> --prompt-file <path>");
+  const [id, runIdFlag, runId, promptFileFlag, promptFile] = args;
+  if (!id || runIdFlag !== "--run-id" || !runId || promptFileFlag !== "--prompt-file" || !promptFile) {
+    throw new Error("Usage: devspace agents __worker <id> --run-id <run-id> --prompt-file <path>");
   }
 
   const config = loadConfig();
-  const store = createLocalAgentStore(config);
-  const record = store.get(id);
-  if (!record) throw new Error(`Unknown subagent id: ${id}`);
-
-  store.update(record.id, { status: "running", error: undefined });
+  const runner = new LocalAgentSessionRunner(config);
   try {
-    const profiles = await loadLocalAgentProfiles(config, record.workspaceRoot);
-    const profile = profiles.find((candidate) => candidate.name === record.profileName);
     const prompt = await readFile(promptFile, "utf8");
-    const result = profile
-      ? await runLocalAgentProfile(profile, record, prompt)
-      : await runRawLocalAgentProvider(record, prompt);
-    store.update(record.id, {
-      providerSessionId: result.providerSessionId ?? undefined,
-      status: "idle",
-      latestResponse: result.finalResponse,
-      error: undefined,
+    await runner.execute({
+      agentId: id,
+      runId,
+      prompt,
+      schedulerKind: "detached",
+      schedulerHandle: String(process.pid),
     });
-  } catch (error) {
-    store.update(record.id, {
-      status: "error",
-      error: error instanceof Error ? error.message : String(error),
-    });
+  } finally {
+    rmSync(resolve(promptFile, ".."), { recursive: true, force: true });
   }
 }
 
-async function runLocalAgentProfile(
-  profile: LocalAgentProfile,
-  record: LocalAgentRecord,
-  prompt: string,
-): Promise<LocalAgentRunResult> {
-  const body = profile.body.trim();
-  const fullPrompt = body ? `${body}\n\nTask:\n${prompt}` : prompt;
-  return runLocalAgentProvider(profile.provider, {
-    prompt: fullPrompt,
-    workspace: record.workspaceRoot,
-    providerSessionId: record.providerSessionId,
-    writeMode: "allowed",
-    model: record.model ?? profile.model,
-    thinking: record.thinking ?? profile.thinking,
-  });
-}
-
-async function runRawLocalAgentProvider(
-  record: LocalAgentRecord,
-  prompt: string,
-): Promise<LocalAgentRunResult> {
-  if (record.profileName !== record.provider || !isLocalAgentProvider(record.provider)) {
-    throw new Error(`Subagent profile not found: ${record.profileName}`);
-  }
-
-  return runLocalAgentProvider(record.provider, {
-    prompt,
-    workspace: record.workspaceRoot,
-    providerSessionId: record.providerSessionId,
-    writeMode: "allowed",
-    model: record.model,
-    thinking: record.thinking,
-  });
-}
-
-function spawnAgentWorker(agentId: string, promptFile: string): void {
+function spawnAgentWorker(run: ScheduledLocalAgentRun): void {
+  const promptFile = writeAgentPromptFile(run.prompt);
   const child = spawn(process.execPath, [
     ...process.execArgv,
     fileURLToPath(import.meta.url),
     "agents",
     "__worker",
-    agentId,
+    run.agentId,
+    "--run-id",
+    run.runId,
     "--prompt-file",
     promptFile,
   ], {
@@ -572,7 +503,7 @@ function printAgentsHelp(): void {
       "",
       "Usage:",
       "  devspace agents ls",
-      "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] <prompt>",
+      "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] [--access <policy>] <prompt>",
       "  devspace agents show <id>",
     ].join("\n"),
   );

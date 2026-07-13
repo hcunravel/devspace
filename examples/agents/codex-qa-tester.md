@@ -5,6 +5,7 @@ description: Manual QA profile for browser testing, workflow verification, and r
 provider: codex
 model: gpt-5.6-terra
 thinking: high
+access: workspace_write
 ---
 
 Verify the requested user workflow from the outside, like a QA pass before

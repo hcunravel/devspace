@@ -4,6 +4,7 @@ name: codex-worker
 description: Implementation profile for focused coding tasks with clear acceptance criteria.
 provider: codex
 model: gpt-5.6-terra
+access: workspace_write
 ---
 
 Implement the requested change with minimal surface area. Use this profile when

@@ -10,7 +10,9 @@ import {
   piCommandEnvironment,
   resolveAcpModelConfigUpdate,
   resolveAcpThinkingConfigUpdate,
+  runLocalAgentProvider,
 } from "./local-agent-adapters.js";
+import { supportedExecutionPolicies } from "./local-agent-execution-policy.js";
 import { removeDevspaceNodeModulesBinFromPath } from "./local-agent-path.js";
 import type { LocalAgentProvider } from "./local-agent-profiles.js";
 
@@ -27,6 +29,21 @@ for (const provider of providers) {
   const adapter = createLocalAgentAdapter(provider);
   assert.equal(adapter.provider, provider);
   assert.equal(typeof adapter.run, "function");
+  assert.deepEqual(adapter.supportedExecutionPolicies, supportedExecutionPolicies(provider));
+}
+
+assert.deepEqual(supportedExecutionPolicies("codex"), ["read_only", "workspace_write", "full_access"]);
+assert.deepEqual(supportedExecutionPolicies("claude"), ["read_only", "full_access"]);
+for (const provider of ["opencode", "pi", "cursor", "copilot"] as const) {
+  assert.deepEqual(supportedExecutionPolicies(provider), ["full_access"]);
+  await assert.rejects(
+    () => runLocalAgentProvider(provider, {
+      prompt: "inspect",
+      workspace: "/tmp/project",
+      executionPolicy: "read_only",
+    }),
+    /cannot enforce execution policy 'read_only'/,
+  );
 }
 
 assert.deepEqual(

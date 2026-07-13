@@ -13,6 +13,7 @@ const profiles: LocalAgentProfile[] = [
     provider: "codex",
     model: "gpt-5-codex",
     thinking: "high",
+    executionPolicy: "read_only",
     filePath: "/workspace/.devspace/agents/reviewer.md",
     body: "Review carefully.",
     disabled: false,
@@ -22,6 +23,7 @@ const profiles: LocalAgentProfile[] = [
     description: "A profile that shadows the raw provider.",
     provider: "opencode",
     model: "qwen/custom",
+    executionPolicy: "full_access",
     filePath: "/workspace/.devspace/agents/claude.md",
     body: "Use OpenCode.",
     disabled: false,
@@ -33,6 +35,7 @@ assert.deepEqual(parseLocalAgentRunArgs(["codex", "hello", "world"]), {
   prompt: "hello world",
   model: undefined,
   thinking: undefined,
+  executionPolicy: undefined,
 });
 
 assert.deepEqual(parseLocalAgentRunArgs(["codex", "--model", "gpt-5.1", "hello"]), {
@@ -40,6 +43,7 @@ assert.deepEqual(parseLocalAgentRunArgs(["codex", "--model", "gpt-5.1", "hello"]
   prompt: "hello",
   model: "gpt-5.1",
   thinking: undefined,
+  executionPolicy: undefined,
 });
 
 assert.deepEqual(parseLocalAgentRunArgs(["codex", "--model=gpt-5.1", "hello"]), {
@@ -47,6 +51,7 @@ assert.deepEqual(parseLocalAgentRunArgs(["codex", "--model=gpt-5.1", "hello"]), 
   prompt: "hello",
   model: "gpt-5.1",
   thinking: undefined,
+  executionPolicy: undefined,
 });
 
 assert.deepEqual(parseLocalAgentRunArgs(["codex", "--thinking", "high", "hello"]), {
@@ -54,6 +59,7 @@ assert.deepEqual(parseLocalAgentRunArgs(["codex", "--thinking", "high", "hello"]
   prompt: "hello",
   model: undefined,
   thinking: "high",
+  executionPolicy: undefined,
 });
 
 assert.deepEqual(parseLocalAgentRunArgs(["codex", "--thinking=high", "hello"]), {
@@ -61,11 +67,25 @@ assert.deepEqual(parseLocalAgentRunArgs(["codex", "--thinking=high", "hello"]), 
   prompt: "hello",
   model: undefined,
   thinking: "high",
+  executionPolicy: undefined,
 });
 
 assert.throws(
   () => parseLocalAgentRunArgs(["codex", "--model"]),
   /Missing value for --model/,
+);
+
+assert.deepEqual(parseLocalAgentRunArgs(["codex", "--access", "workspace_write", "change it"]), {
+  target: "codex",
+  prompt: "change it",
+  model: undefined,
+  thinking: undefined,
+  executionPolicy: "workspace_write",
+});
+
+assert.throws(
+  () => parseLocalAgentRunArgs(["codex", "--access", "invalid", "change it"]),
+  /Execution policy must be/,
 );
 
 assert.throws(
@@ -80,6 +100,7 @@ assert.throws(
   assert.equal(target?.provider, "codex");
   assert.equal(target?.model, "gpt-5-codex");
   assert.equal(target?.thinking, "high");
+  assert.equal(target?.executionPolicy, "read_only");
 }
 
 {
@@ -87,6 +108,7 @@ assert.throws(
   assert.equal(target?.kind, "profile");
   assert.equal(target?.model, "gpt-5.2");
   assert.equal(target?.thinking, "xhigh");
+  assert.equal(target?.executionPolicy, "read_only");
 }
 
 {
@@ -96,6 +118,7 @@ assert.throws(
   assert.equal(target?.provider, "opencode");
   assert.equal(target?.model, undefined);
   assert.equal(target?.thinking, undefined);
+  assert.equal(target?.executionPolicy, "read_only");
 }
 
 {
@@ -103,6 +126,7 @@ assert.throws(
   assert.equal(target?.kind, "provider");
   assert.equal(target?.model, "kimi-k2");
   assert.equal(target?.thinking, "deep");
+  assert.equal(target?.executionPolicy, "read_only");
 }
 
 {

@@ -1,0 +1,71 @@
+import type { ServerConfig } from "./config.js";
+
+export type ToolCategory = "workspace" | "direct" | "workflow" | "delegation";
+
+export const TOOL_NAMES = {
+  workspace: { open: "open_workspace" },
+  direct: {
+    read: "read", write: "write", edit: "edit", grep: "grep", glob: "glob", ls: "ls", shell: "bash",
+    applyPatch: "apply_patch", execCommand: "exec_command", writeStdin: "write_stdin", showChanges: "show_changes",
+  },
+  workflow: {
+    runSkill: "run_skill", searchSkills: "search_skills", resolveSkill: "resolve_skill",
+    getPlan: "get_plan", updatePlan: "update_plan", getGoal: "get_goal", createGoal: "create_goal",
+    updateGoal: "update_goal", writeReport: "write_workflow_report", createAcceptance: "create_acceptance_report",
+    commitAccepted: "commit_accepted_task", createCodexTask: "create_codex_task",
+    prepareWork: "prepare_work",
+    listProductLines: "list_product_lines", createProductLine: "create_product_line", openProductLine: "open_product_line",
+    listGoals: "list_goals", createMilestone: "create_milestone", listMilestones: "list_milestones", activateMilestone: "activate_milestone",
+    createTask: "create_task", listTasks: "list_tasks", updateTask: "update_task",
+    startWorkSession: "start_work_session", resumeTask: "resume_task", showWorkSession: "show_work_session",
+    checkpointSession: "checkpoint_session", handoffSession: "handoff_session", closeWorkSession: "close_work_session",
+  },
+  delegation: {
+    checkQuota: "check_codex_quota", list: "list_subagents", run: "run_subagent_task", show: "show_subagent",
+  },
+} as const;
+
+export interface ToolCatalogEntry {
+  name: string;
+  category: ToolCategory;
+  enabled(config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab">): boolean;
+}
+
+const always = () => true;
+const entries: ToolCatalogEntry[] = [
+  { name: TOOL_NAMES.workspace.open, category: "workspace", enabled: always },
+  { name: TOOL_NAMES.direct.read, category: "direct", enabled: always },
+  { name: TOOL_NAMES.direct.edit, category: "direct", enabled: (config) => config.toolMode !== "codex" },
+  { name: TOOL_NAMES.direct.write, category: "direct", enabled: (config) => config.toolMode !== "codex" },
+  { name: TOOL_NAMES.direct.shell, category: "direct", enabled: (config) => config.toolMode !== "codex" },
+  { name: TOOL_NAMES.direct.grep, category: "direct", enabled: (config) => config.toolMode === "full" },
+  { name: TOOL_NAMES.direct.glob, category: "direct", enabled: (config) => config.toolMode === "full" },
+  { name: TOOL_NAMES.direct.ls, category: "direct", enabled: (config) => config.toolMode === "full" },
+  { name: TOOL_NAMES.direct.applyPatch, category: "direct", enabled: (config) => config.toolMode === "codex" },
+  { name: TOOL_NAMES.direct.execCommand, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
+  { name: TOOL_NAMES.direct.writeStdin, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
+  { name: TOOL_NAMES.direct.showChanges, category: "direct", enabled: (config) => config.widgets === "changes" },
+  ...Object.values(TOOL_NAMES.workflow).map((name) => ({ name, category: "workflow" as const, enabled: always })),
+  ...Object.values(TOOL_NAMES.delegation).map((name) => ({ name, category: "delegation" as const, enabled: always })),
+];
+
+export const TOOL_CATALOG: readonly ToolCatalogEntry[] = entries;
+
+export function catalogToolNames(category: ToolCategory): string[] {
+  return entries.filter((entry) => entry.category === category).map((entry) => entry.name);
+}
+
+export function enabledToolNames(
+  config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab">,
+  category?: ToolCategory,
+): string[] {
+  return entries
+    .filter((entry) => (!category || entry.category === category) && entry.enabled(config))
+    .map((entry) => entry.name);
+}
+
+export function assertToolCatalogValid(): void {
+  const names = entries.map((entry) => entry.name);
+  const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
+  if (duplicates.length > 0) throw new Error(`Duplicate tool catalog entries: ${Array.from(new Set(duplicates)).join(", ")}`);
+}

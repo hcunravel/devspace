@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ServerConfig } from "./config.js";
+import { readExecutionPolicy, type LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 
 export type LocalAgentProvider = "codex" | "claude" | "opencode" | "pi" | "cursor" | "copilot";
 
@@ -21,6 +22,7 @@ export interface LocalAgentProfile {
   provider: LocalAgentProvider;
   model?: string;
   thinking?: string;
+  executionPolicy: LocalAgentExecutionPolicy;
   filePath: string;
   body: string;
   disabled: boolean;
@@ -32,6 +34,7 @@ export interface LocalAgentProfileSummary {
   provider: LocalAgentProvider;
   model?: string;
   thinking?: string;
+  executionPolicy: LocalAgentExecutionPolicy;
 }
 
 interface ParsedFrontmatter {
@@ -74,6 +77,7 @@ export function summarizeLocalAgentProfile(
     provider: profile.provider,
     model: profile.model,
     thinking: profile.thinking,
+    executionPolicy: profile.executionPolicy,
   };
 }
 
@@ -158,6 +162,7 @@ function profileFromFrontmatter(
     provider,
     model: readString(frontmatter, "model"),
     thinking: readString(frontmatter, "thinking"),
+    executionPolicy: readExecutionPolicy(frontmatter.access),
     filePath,
     body,
     disabled: frontmatter.disabled === true,

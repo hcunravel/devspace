@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkflowControlPlane } from "./workflow-control-plane.js";
+import { WorkflowStateStore } from "./workflow-state-store.js";
+
+const root = await mkdtemp(join(tmpdir(), "devspace-control-plane-test-"));
+try {
+  const stateDir = join(root, "state");
+  const workspaceRoot = join(root, "workspace");
+  const control = new WorkflowControlPlane(stateDir);
+  const proposed = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "建立健康管理系统", result: "建立健康管理系统", intent: "implement" });
+  assert.equal(proposed.outcome, "confirmation_required");
+  assert.match(proposed.proposal?.slug ?? "", /^product-/);
+  assert.equal(control.listProductLines().length, 0);
+  const productLine = control.createProductLine({ slug: "Trading Desk", name: "Trading", workspaceId: "ws_1", workspaceRoot });
+  assert.equal(productLine.slug, "trading-desk");
+  assert.equal(control.listProductLines().length, 1);
+  const goal = control.createGoal(productLine.id, {
+    objective: "Deliver deterministic decisions", scopeIn: [], scopeOut: [], successCriteria: ["accepted"],
+    verification: [], stopConditions: [], status: "active",
+  });
+  assert.throws(() => control.createGoal(productLine.id, {
+    objective: "conflict", scopeIn: [], scopeOut: [], successCriteria: [], verification: [], stopConditions: [], status: "active",
+  }), /active Goal/);
+  control.createGoal(productLine.id, {
+    objective: "historical", scopeIn: [], scopeOut: [], successCriteria: [], verification: [], stopConditions: [], status: "archived",
+  });
+  assert.equal(control.listGoals(productLine.id).length, 2);
+  const milestone = control.createMilestone({ productLineId: productLine.id, goalId: goal.id, title: "L4", outcome: "User acceptance", status: "active" });
+  assert.throws(() => control.createMilestone({ productLineId: productLine.id, goalId: goal.id, title: "Other", outcome: "conflict", status: "active" }), /active Milestone/);
+  const plan = control.putPlan(milestone.id, 0, {
+    title: "Deliver L4", scopeIn: [], scopeOut: [], validation: ["npm test"], risks: [], status: "active",
+    steps: [{ step: "Implement", status: "in_progress" }],
+  });
+  assert.throws(() => control.putPlan(milestone.id, 0, { ...plan, title: "stale" }), /revision conflict/);
+  const task = control.createTask({ planId: plan.id, title: "Implement", planStepIds: [plan.steps[0]!.stepId!] });
+  const first = control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot });
+  assert.equal(first.mode, "writer");
+  assert.throws(() => control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot }), /active Writer/);
+  control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot, mode: "read_only" });
+  const checkpoint = control.handoffSession(first.id, { completed: ["implementation"], nextStep: "verify" });
+  assert.equal(checkpoint.reason, "handoff");
+  const prepared = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "继续上次的任务", intent: "implement" });
+  assert.equal(prepared.outcome, "resumed");
+  const resumed = prepared.context!;
+  assert.equal(resumed.checkpoint?.id, checkpoint.id);
+  assert.equal(resumed.task.id, task.id);
+  assert.equal(resumed.productLine.id, productLine.id);
+  assert.ok(resumed.session);
+  control.assertWriter(resumed.session!.id, "ws_1");
+  control.closeWorkSession(resumed.session!.id, { completed: ["verified"] });
+  const currentTask = control.listTasks(plan.id)[0]!;
+  control.updateTaskStatus(currentTask.id, currentTask.revision, "completed");
+  assert.equal(control.getPlanByMilestone(milestone.id)?.steps[0]?.status, "completed");
+  const discussion = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "Trading 的长期方向是什么", intent: "discuss" });
+  assert.equal(discussion.outcome, "discussion");
+  const draft = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "为 Trading 增加风险复核面板", intent: "design" });
+  assert.equal(draft.outcome, "drafted");
+  assert.equal(draft.context?.session, undefined);
+  control.createTask({ planId: plan.id, title: "并行方案" });
+  control.createTask({ planId: plan.id, title: "并行方案" });
+  const ambiguous = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "并行方案", intent: "design" });
+  assert.equal(ambiguous.outcome, "ambiguous");
+  assert.equal(ambiguous.candidates?.length, 2);
+  const unrelated = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "建立家庭菜谱系统", intent: "design" });
+  assert.equal(unrelated.outcome, "confirmation_required");
+  control.close();
+
+  const legacyState = join(root, "legacy-state");
+  const legacyWorkspace = join(root, "legacy-project");
+  const legacyStore = new WorkflowStateStore(legacyState, legacyWorkspace);
+  legacyStore.createGoal(() => ({ objective: "Legacy goal", scopeIn: [], scopeOut: [], successCriteria: [], verification: [], stopConditions: [], status: "active", revision: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
+  legacyStore.updatePlan(0, () => ({ title: "Legacy plan", scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active", revision: 1, steps: [{ step: "Legacy", status: "pending" }], updatedAt: new Date().toISOString() }));
+  legacyStore.close();
+  const legacyControl = new WorkflowControlPlane(legacyState);
+  const imported = legacyControl.migrateLegacyWorkspace("legacy-ws", legacyWorkspace);
+  assert.match(imported?.name ?? "", /Legacy/);
+  assert.equal(legacyControl.migrateLegacyWorkspace("legacy-ws", legacyWorkspace)?.id, imported?.id);
+  assert.equal(legacyControl.openProductLine(imported!.id).plan?.title, "Legacy plan");
+  legacyControl.close();
+} finally {
+  await rm(root, { recursive: true, force: true });
+}

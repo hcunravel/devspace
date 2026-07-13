@@ -3,6 +3,11 @@ import { resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { LocalAgentProvider } from "./local-agent-profiles.js";
+import {
+  assertExecutionPolicySupported,
+  supportedExecutionPolicies,
+  type LocalAgentExecutionPolicy,
+} from "./local-agent-execution-policy.js";
 import { removeDevspaceNodeModulesBinFromPath } from "./local-agent-path.js";
 import {
   createCodexSdkLocalAgentRuntime,
@@ -12,6 +17,7 @@ import {
 
 export interface LocalAgentAdapter {
   readonly provider: LocalAgentProvider;
+  readonly supportedExecutionPolicies: readonly LocalAgentExecutionPolicy[];
   run(input: LocalAgentRunInput): Promise<LocalAgentRunResult>;
 }
 
@@ -25,7 +31,9 @@ export async function runLocalAgentProvider(
   provider: LocalAgentProvider,
   input: LocalAgentRunInput,
 ): Promise<LocalAgentRunResult> {
-  return createLocalAgentAdapter(provider).run(input);
+  const adapter = createLocalAgentAdapter(provider);
+  assertExecutionPolicySupported(provider, input.executionPolicy);
+  return adapter.run(input);
 }
 
 export function createLocalAgentAdapter(provider: LocalAgentProvider): LocalAgentAdapter {
@@ -46,6 +54,7 @@ export function createLocalAgentAdapter(provider: LocalAgentProvider): LocalAgen
 
 class CodexLocalAgentAdapter implements LocalAgentAdapter {
   readonly provider = "codex" as const;
+  readonly supportedExecutionPolicies = supportedExecutionPolicies(this.provider);
 
   async run(input: LocalAgentRunInput): Promise<LocalAgentRunResult> {
     const runtime = await createCodexSdkLocalAgentRuntime();
@@ -55,8 +64,10 @@ class CodexLocalAgentAdapter implements LocalAgentAdapter {
 
 class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
   readonly provider = "claude" as const;
+  readonly supportedExecutionPolicies = supportedExecutionPolicies(this.provider);
 
   async run(input: LocalAgentRunInput): Promise<LocalAgentRunResult> {
+    assertExecutionPolicySupported(this.provider, input.executionPolicy);
     const { query } = await import("@anthropic-ai/claude-agent-sdk");
     const claudeExecutable = process.env.CLAUDE_COMMAND ?? resolveExecutable("claude");
     const messages = query({
@@ -66,8 +77,8 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
         model: input.model,
         ...(input.thinking ? { thinking: { type: "adaptive" } as const, effort: input.thinking as EffortLevel } : {}),
         resume: input.providerSessionId,
-        permissionMode: "bypassPermissions",
-        allowDangerouslySkipPermissions: true,
+        permissionMode: input.executionPolicy === "read_only" ? "plan" : "bypassPermissions",
+        allowDangerouslySkipPermissions: input.executionPolicy === "full_access",
         env: claudeCommandEnvironment(process.env),
         ...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
       },
@@ -140,8 +151,10 @@ export function claudeCommandEnvironment(env: NodeJS.ProcessEnv): NodeJS.Process
 
 class OpencodeLocalAgentAdapter implements LocalAgentAdapter {
   readonly provider = "opencode" as const;
+  readonly supportedExecutionPolicies = supportedExecutionPolicies(this.provider);
 
   async run(input: LocalAgentRunInput): Promise<LocalAgentRunResult> {
+    assertExecutionPolicySupported(this.provider, input.executionPolicy);
     const { createOpencode } = await import("@opencode-ai/sdk/v2");
     const { client, server } = await createOpencode();
     try {
@@ -166,12 +179,17 @@ class OpencodeLocalAgentAdapter implements LocalAgentAdapter {
 }
 
 class AcpLocalAgentAdapter implements LocalAgentAdapter {
+  readonly supportedExecutionPolicies: readonly LocalAgentExecutionPolicy[];
+
   constructor(
     readonly provider: "cursor" | "copilot",
     private readonly command: [string, ...string[]],
-  ) {}
+  ) {
+    this.supportedExecutionPolicies = supportedExecutionPolicies(provider);
+  }
 
   async run(input: LocalAgentRunInput): Promise<LocalAgentRunResult> {
+    assertExecutionPolicySupported(this.provider, input.executionPolicy);
     const { client } = await import("@agentclientprotocol/sdk");
     const { methods } = await import("@agentclientprotocol/sdk");
     const { ndJsonStream } = await import("@agentclientprotocol/sdk");
@@ -332,8 +350,10 @@ function selectAcpAllowPermissionOption(options: Array<{ optionId: string; kind:
 
 class PiRpcLocalAgentAdapter implements LocalAgentAdapter {
   readonly provider = "pi" as const;
+  readonly supportedExecutionPolicies = supportedExecutionPolicies(this.provider);
 
   async run(input: LocalAgentRunInput): Promise<LocalAgentRunResult> {
+    assertExecutionPolicySupported(this.provider, input.executionPolicy);
     const args = ["--mode", "rpc"];
     if (input.model) args.push("--model", input.model);
     if (input.thinking) args.push("--thinking", input.thinking);

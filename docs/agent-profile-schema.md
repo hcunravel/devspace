@@ -21,6 +21,7 @@ description: Read-only reviewer for bugs, security risks, and missing tests.
 provider: codex
 model: gpt-5.6-terra
 thinking: high
+access: read_only
 disabled: false
 ---
 
@@ -106,6 +107,21 @@ DevSpace passes this through to providers that expose a matching control:
 - `pi`: `--thinking`.
 - `opencode`: model variant.
 - `cursor` and `copilot`: ACP thought-level config when supported.
+
+### `access`
+
+Execution policy enforced by the selected provider Adapter:
+
+```yaml
+access: read_only
+access: workspace_write
+access: full_access
+```
+
+The default is `read_only`. DevSpace rejects a run before starting the provider
+when that provider cannot enforce the requested policy. It never silently
+widens access. Codex supports all three policies; other provider support is
+reported by DevSpace and may be narrower.
 
 ### `disabled`
 

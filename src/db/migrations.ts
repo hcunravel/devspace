@@ -22,6 +22,26 @@ const migrations: Migration[] = [
     name: "local-agent-sessions",
     up: migrateLocalAgentSessions,
   },
+  {
+    version: 4,
+    name: "local-agent-execution-policy",
+    up: migrateLocalAgentExecutionPolicy,
+  },
+  {
+    version: 5,
+    name: "local-agent-run-lifecycle",
+    up: migrateLocalAgentRunLifecycle,
+  },
+  {
+    version: 6,
+    name: "durable-workflow-state",
+    up: migrateDurableWorkflowState,
+  },
+  {
+    version: 7,
+    name: "workflow-control-plane",
+    up: migrateWorkflowControlPlane,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -172,6 +192,143 @@ function migrateLocalAgentSessions(sqlite: Database.Database): void {
   `);
 
   addColumnIfMissing(sqlite, "local_agent_sessions", "thinking", "text");
+}
+
+function migrateLocalAgentExecutionPolicy(sqlite: Database.Database): void {
+  addColumnIfMissing(
+    sqlite,
+    "local_agent_sessions",
+    "execution_policy",
+    "text not null default 'read_only'",
+  );
+}
+
+function migrateLocalAgentRunLifecycle(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "local_agent_sessions", "run_id", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "scheduler_kind", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "scheduler_handle", "text");
+}
+
+function migrateDurableWorkflowState(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workflow_states (
+      workspace_key text not null,
+      kind text not null check(kind in ('plan', 'goal')),
+      revision integer not null,
+      payload_json text not null,
+      updated_at text not null,
+      primary key (workspace_key, kind)
+    );
+  `);
+}
+
+function migrateWorkflowControlPlane(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists product_lines (
+      id text primary key,
+      slug text not null unique,
+      name text not null,
+      description text not null default '',
+      status text not null check(status in ('active', 'archived')),
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create table if not exists product_line_workspaces (
+      product_line_id text not null references product_lines(id) on delete cascade,
+      workspace_id text not null,
+      workspace_root text not null,
+      is_default integer not null default 0,
+      created_at text not null,
+      primary key (product_line_id, workspace_id)
+    );
+
+    create table if not exists workflow_goals (
+      id text primary key,
+      product_line_id text not null references product_lines(id) on delete cascade,
+      payload_json text not null,
+      status text not null check(status in ('active', 'blocked', 'completed', 'archived')),
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists workflow_goals_one_active
+      on workflow_goals(product_line_id) where status = 'active';
+
+    create table if not exists workflow_milestones (
+      id text primary key,
+      product_line_id text not null references product_lines(id) on delete cascade,
+      goal_id text not null references workflow_goals(id) on delete cascade,
+      title text not null,
+      outcome text not null,
+      acceptance_json text not null,
+      status text not null check(status in ('draft', 'active', 'blocked', 'completed', 'archived')),
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists workflow_milestones_one_active
+      on workflow_milestones(product_line_id) where status = 'active';
+
+    create table if not exists workflow_plans (
+      id text primary key,
+      milestone_id text not null unique references workflow_milestones(id) on delete cascade,
+      payload_json text not null,
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create table if not exists workflow_tasks (
+      id text primary key,
+      plan_id text not null references workflow_plans(id) on delete cascade,
+      title text not null,
+      scope_json text not null,
+      plan_step_ids_json text not null,
+      status text not null check(status in ('queued', 'active', 'blocked', 'completed', 'archived')),
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create table if not exists workflow_work_sessions (
+      id text primary key,
+      task_id text not null references workflow_tasks(id) on delete cascade,
+      workspace_id text not null,
+      workspace_root text not null,
+      mode text not null check(mode in ('read_only', 'writer')),
+      status text not null check(status in ('active', 'checkpointed', 'handed_off', 'closed', 'expired')),
+      lease_expires_at text,
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists workflow_sessions_one_writer
+      on workflow_work_sessions(task_id) where mode = 'writer' and status = 'active';
+
+    create table if not exists workflow_checkpoints (
+      id text primary key,
+      task_id text not null references workflow_tasks(id) on delete cascade,
+      work_session_id text references workflow_work_sessions(id) on delete set null,
+      reason text not null,
+      deterministic_json text not null,
+      summary_json text not null,
+      created_at text not null
+    );
+
+    create table if not exists workflow_events (
+      id integer primary key autoincrement,
+      product_line_id text,
+      entity_type text not null,
+      entity_id text not null,
+      event_type text not null,
+      payload_json text not null,
+      created_at text not null
+    );
+    create index if not exists workflow_events_entity_idx
+      on workflow_events(entity_type, entity_id, id desc);
+  `);
 }
 
 function addColumnIfMissing(

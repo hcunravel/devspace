@@ -83,6 +83,10 @@ export const localAgentSessions = sqliteTable(
     provider: text("provider").notNull(),
     model: text("model"),
     thinking: text("thinking"),
+    executionPolicy: text("execution_policy").notNull().default("read_only"),
+    runId: text("run_id"),
+    schedulerKind: text("scheduler_kind"),
+    schedulerHandle: text("scheduler_handle"),
     providerSessionId: text("provider_session_id"),
     status: text("status").notNull(),
     latestResponse: text("latest_response"),
@@ -96,6 +100,62 @@ export const localAgentSessions = sqliteTable(
     index("local_agent_sessions_provider_session_id_idx").on(table.providerSessionId),
   ],
 );
+
+export const workflowStates = sqliteTable(
+  "workflow_states",
+  {
+    workspaceKey: text("workspace_key").notNull(),
+    kind: text("kind").notNull(),
+    revision: integer("revision").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceKey, table.kind] })],
+);
+
+export const productLines = sqliteTable("product_lines", {
+  id: text("id").primaryKey(), slug: text("slug").notNull().unique(), name: text("name").notNull(),
+  description: text("description").notNull(), status: text("status").notNull(), revision: integer("revision").notNull(),
+  createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const productLineWorkspaces = sqliteTable("product_line_workspaces", {
+  productLineId: text("product_line_id").notNull(), workspaceId: text("workspace_id").notNull(),
+  workspaceRoot: text("workspace_root").notNull(), isDefault: integer("is_default").notNull(), createdAt: text("created_at").notNull(),
+}, (table) => [primaryKey({ columns: [table.productLineId, table.workspaceId] })]);
+
+export const workflowGoals = sqliteTable("workflow_goals", {
+  id: text("id").primaryKey(), productLineId: text("product_line_id").notNull(), payloadJson: text("payload_json").notNull(),
+  status: text("status").notNull(), revision: integer("revision").notNull(), createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const workflowMilestones = sqliteTable("workflow_milestones", {
+  id: text("id").primaryKey(), productLineId: text("product_line_id").notNull(), goalId: text("goal_id").notNull(),
+  title: text("title").notNull(), outcome: text("outcome").notNull(), acceptanceJson: text("acceptance_json").notNull(),
+  status: text("status").notNull(), revision: integer("revision").notNull(), createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const workflowPlans = sqliteTable("workflow_plans", {
+  id: text("id").primaryKey(), milestoneId: text("milestone_id").notNull().unique(), payloadJson: text("payload_json").notNull(),
+  revision: integer("revision").notNull(), createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const workflowTasks = sqliteTable("workflow_tasks", {
+  id: text("id").primaryKey(), planId: text("plan_id").notNull(), title: text("title").notNull(), scopeJson: text("scope_json").notNull(),
+  planStepIdsJson: text("plan_step_ids_json").notNull(), status: text("status").notNull(), revision: integer("revision").notNull(),
+  createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const workflowWorkSessions = sqliteTable("workflow_work_sessions", {
+  id: text("id").primaryKey(), taskId: text("task_id").notNull(), workspaceId: text("workspace_id").notNull(),
+  workspaceRoot: text("workspace_root").notNull(), mode: text("mode").notNull(), status: text("status").notNull(),
+  leaseExpiresAt: text("lease_expires_at"), revision: integer("revision").notNull(), createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
+});
+
+export const workflowCheckpoints = sqliteTable("workflow_checkpoints", {
+  id: text("id").primaryKey(), taskId: text("task_id").notNull(), workSessionId: text("work_session_id"), reason: text("reason").notNull(),
+  deterministicJson: text("deterministic_json").notNull(), summaryJson: text("summary_json").notNull(), createdAt: text("created_at").notNull(),
+});
 
 export type WorkspaceSessionRow = typeof workspaceSessions.$inferSelect;
 export type NewWorkspaceSessionRow = typeof workspaceSessions.$inferInsert;

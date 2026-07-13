@@ -30,8 +30,8 @@ assert.equal(checkLocalAgentProviderAvailability("codex").available, true);
 
 assert.equal(
   formatLocalAgentProviderAvailabilitySummary([
-    { name: "codex", available: true },
-    { name: "pi", available: false, reason: "pi executable not found" },
+    { name: "codex", available: true, supportedExecutionPolicies: ["read_only", "workspace_write", "full_access"] },
+    { name: "pi", available: false, reason: "pi executable not found", supportedExecutionPolicies: ["full_access"] },
   ]),
   "available: codex; unavailable: pi (pi executable not found)",
 );

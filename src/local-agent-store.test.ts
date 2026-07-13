@@ -15,6 +15,7 @@ try {
     workspaceRoot: join(root, "project"),
     profileName: "reviewer",
     provider: "codex",
+    executionPolicy: "read_only",
     model: "gpt-5.4",
     thinking: "high",
   });
@@ -52,6 +53,7 @@ try {
     workspaceRoot: join(root, "project"),
     profileName: "explorer",
     provider: "claude",
+    executionPolicy: "read_only",
   });
 
   assert.deepEqual(

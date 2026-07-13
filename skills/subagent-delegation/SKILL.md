@@ -55,6 +55,7 @@ or `--thinking`:
 ```bash
 devspace agents run <profile-or-provider> --model <model> "<prompt>"
 devspace agents run <profile-or-provider> --thinking <level> "<prompt>"
+devspace agents run <profile-or-provider> --access <read_only|workspace_write|full_access> "<prompt>"
 ```
 
 Use `--thinking` only when the user asks for a specific reasoning depth or when
@@ -62,6 +63,11 @@ the task clearly needs a different effort than the configured profile default.
 Thinking values are provider-specific passthrough values. Use names supported by
 the selected local agent harness; DevSpace does not translate values between
 providers.
+
+Profiles also declare an enforced execution policy. Raw provider runs default
+to `read_only`. Use `--access` only when the user explicitly authorizes a
+different policy. DevSpace fails closed when the provider cannot enforce the
+requested policy; do not retry with broader access without explicit approval.
 
 Good delegation targets:
 

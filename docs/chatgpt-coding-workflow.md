@@ -6,26 +6,28 @@ verification, and show the user what changed.
 
 ## Unified DevSpace Lab Entry Point
 
-`devspace-lab` is the primary user-facing workspace. It combines durable
-Goal/Plan/report workflows with direct workspace tools and explicit subagent
-delegation.
+`devspace-lab` is the primary user-facing workspace. The user describes the
+result in ordinary language; DevSpace keeps Goal, Plan, Task, Work Session,
+Checkpoint, agent routing, and Skill details behind that interaction.
 
-Choose one execution mode from the user's request:
+After `open_workspace`, call `prepare_work` for non-trivial design or
+implementation. It matches the request against unfinished work and returns one
+of four useful outcomes:
 
-- `Audit`: inspect and verify without modifying files.
-- `Design`: produce exact scope, verification, rollback, and risks without modifying files.
-- `Direct Implementation`: use `edit` and `write` directly for an explicitly approved, small, bounded change.
-- `Delegated Implementation`: use `run_subagent_task` only after the user explicitly requests or approves delegation.
+- resume the unique matching Task automatically
+- persist a design draft without acquiring a Writer lease
+- ask the user to choose between genuinely ambiguous matches
+- propose a new Product Line and wait for confirmation before creating it
 
-Direct Implementation normally stays within three files and roughly 150
-changed lines, with clear target files and known verification. These are
-advisory thresholds. Broad refactors, migrations, unresolved cross-module
-failures, new core dependencies, or protected runtime changes should return to
-Design or use explicit delegation.
+Discussion does not need a Task. Explicit implementation acquires the Task's
+Writer lease. Ask before a long-term route change, high-risk action, parallel
+worktree, broad authority, unusual quota use, or external side effect. Internal
+identifiers are diagnostic data, not normal user inputs or outputs.
 
-DevSpace Lab never starts Codex, Claude, OpenCode, or another provider merely
-because a task appears complex. Delegation remains visible through the selected
-profile/provider and returned session identifier.
+Read-only inspection agents may run automatically when useful. A writing agent
+must be bound to an authorized Task holding the Workspace Writer lease.
+Delegation remains inspectable through the selected Profile, Provider, policy,
+and Local agent session.
 
 Before a Codex worker starts, DevSpace Lab reads the live five-hour and weekly
 Codex quota through the local Codex app-server. `check_codex_quota` combines
@@ -68,6 +70,46 @@ when the user wants a specific correction. Re-state the requested change, keep
 the accepted parts unchanged, re-run the affected verification, and perform
 acceptance only after the revised result is complete. Start a new session when
 the goal or scope materially changes.
+
+## Delegated execution policy
+
+Every subagent profile declares `access: read_only`, `workspace_write`, or
+`full_access`. DevSpace enforces that policy through the selected provider
+Adapter and rejects unsupported combinations before starting the provider. Raw
+provider runs default to `read_only`; access is never widened silently.
+
+CLI and MCP use the same durable local-agent session lifecycle. Runs are guarded
+by a unique run id so a late worker cannot overwrite a newer result. MCP
+in-process runs are reconciled across server restarts, detached CLI workers are
+checked by PID and command identity, and unclaimed starting runs fail after the
+dispatch grace period.
+
+## Durable product workflow
+
+Long-lived workflow identity belongs to a Product Line, not a Workspace or a
+ChatGPT conversation. Each Product Line retains Goal history, permits one active
+Goal and one active Milestone, and gives that Milestone one shared Plan. The Plan
+is split into independently resumable Tasks.
+
+For implementation, DevSpace starts a Work Session for one Task and Workspace.
+A Task permits one active Writer Work Session; other conversations may inspect
+it in read-only mode. Checkpoints and handoff are automatic. A later
+conversation sends its natural-language request through `prepare_work`; a
+unique match resumes with a compact recovery card built from the latest
+Checkpoint and current Git facts. MCP transport session IDs are diagnostic only
+and are never durable workflow identity.
+
+All workflow writes use transactional SQLite compare-and-swap updates. Writer
+leases last 30 minutes and renew on authorized writes. Existing workspace Goal
+and Plan rows are imported once into a `Legacy: <workspace>` Product Line and
+remain untouched as rollback evidence.
+
+## Authoritative catalogs
+
+The Tool catalog is the source of truth for registered names, categories,
+enablement, and advertised capabilities. MCP tests compare `listTools()` with
+the catalog. Skill search, slash aliases, source precedence, instructions, and
+activation are likewise resolved through one Skill activation Module.
 
 ## Open One Workspace
 
@@ -142,7 +184,7 @@ new context during later tool calls.
 
 ## Skills
 
-Skills are enabled by default for coding-agent workflows.
+Skills are available as internal coding-agent capabilities.
 
 DevSpace discovers standard Agent Skills from:
 
@@ -156,8 +198,9 @@ It also keeps compatibility with:
 
 Legacy project paths such as `.pi/skills` can be added through `DEVSPACE_SKILL_PATHS` when needed.
 
-When `open_workspace` returns matching skills, the model should read the
-advertised `SKILL.md` before following that skill.
+The model should activate a Skill only when the user explicitly names it or its
+process materially affects safety or quality. Skill discovery and names stay
+out of the normal user-facing workflow.
 
 Skill paths may be outside the workspace. DevSpace only permits reading:
 
@@ -178,6 +221,8 @@ DevSpace exposes these tool names:
 
 Unified workflow and delegation additionally expose:
 
+- `prepare_work`
+- advanced internal workflow controls such as Product Line, Task, Work Session, checkpoint, and handoff tools
 - `get_plan`, `update_plan`, `get_goal`, `create_goal`, `update_goal`
 - `write_workflow_report`, `create_codex_task`, `create_acceptance_report`
 - `check_codex_quota`, `run_subagent_task`, `show_subagent`, `list_subagents`

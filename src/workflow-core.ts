@@ -1,11 +1,14 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
-import { homedir } from "node:os";
-import type { Skill } from "@earendil-works/pi-coding-agent";
 import { isPathInsideRoot } from "./roots.js";
-import { formatPathForPrompt } from "./skills.js";
+import { WorkflowStateStore } from "./workflow-state-store.js";
+export {
+  searchSkills as searchWorkflowSkills,
+  resolveSkill as resolveWorkflowSkill,
+  skillInstructions,
+} from "./skill-activation.js";
+export type { SearchableSkill } from "./skill-activation.js";
 
 export type WorkflowReportType =
   | "grill"
@@ -18,16 +21,8 @@ export type WorkflowReportType =
 export type PlanStepStatus = "pending" | "in_progress" | "blocked" | "completed" | "skipped";
 export type GoalStatus = "active" | "blocked" | "completed" | "archived";
 
-export interface SearchableSkill {
-  name: string;
-  description: string;
-  source: "system" | "project" | "global" | "other";
-  path: string;
-  filePath?: string;
-  instructions?: string;
-}
-
 export interface WorkflowPlanStep {
+  stepId?: string;
   step: string;
   status: PlanStepStatus;
   note?: string;
@@ -102,105 +97,13 @@ export interface AcceptanceReportCreated {
   verdict: AcceptanceVerdict;
 }
 
-const SYSTEM_SKILLS: SearchableSkill[] = [
-  {
-    name: "plan",
-    description: "Create, resume, and maintain a durable implementation plan before code changes.",
-    source: "system",
-    path: "skill://devspace/system/plan",
-    instructions: [
-      "# DevSpace Plan",
-      "",
-      "Use for /plan or explicit implementation planning.",
-      "Call get_plan first. Inspect read-only. Persist the complete plan with update_plan.",
-      "Do not modify project files while planning.",
-      "End user-facing planning reports with ## Codex Task when implementation work is produced.",
-    ].join("\n"),
-  },
-  {
-    name: "goal",
-    description: "Define and maintain a durable, verifiable project goal across sessions.",
-    source: "system",
-    path: "skill://devspace/system/goal",
-    instructions: [
-      "# DevSpace Goal",
-      "",
-      "Use for /goal or explicit durable cross-session objectives.",
-      "Call get_goal first. Do not silently replace an active goal.",
-      "Track objective, scope, success criteria, verification, stop conditions, status, and summary.",
-    ].join("\n"),
-  },
-  {
-    name: "codex-task",
-    description: "Generate a Codex-ready task with Codex Routing and copy prompt.",
-    source: "system",
-    path: "skill://devspace/system/codex-task",
-    instructions: [
-      "# Codex Task",
-      "",
-      "Use for /codex-task. Select a source workflow report or ask the user when ambiguous.",
-      "Allowed sources include grill, diagnose, plan, and acceptance reports.",
-      "Every generated task must include Copy Prompt For Codex, Codex Routing, Scope, Verification, Rollback, and Risks.",
-      "Codex Routing is advisory for the human operator; Codex will not auto-switch models from the file.",
-    ].join("\n"),
-  },
-  {
-    name: "acceptance",
-    description: "Verify a completed Codex task against its source task, evidence, scope, and verification requirements.",
-    source: "system",
-    path: "skill://devspace/system/acceptance",
-    instructions: [
-      "# DevSpace Acceptance",
-      "",
-      "Use for /acceptance or explicit Codex result验收.",
-      "Read the source codex-task first. Inspect git status, changed files, focused tests, and artifacts needed by the task.",
-      "Do not modify project files during acceptance except writing an acceptance report.",
-      "Verdict must be PASS, FAIL, or NEEDS_FIX.",
-      "Write the report with create_acceptance_report under reports/devspace-workflow/acceptance/ and include exact acceptedFiles.",
-      "For PASS, preview commit_accepted_task and ask for explicit user confirmation before committing. Never push automatically.",
-    ].join("\n"),
-  },
-];
-
-export function searchWorkflowSkills(input: {
-  workspaceRoot: string;
-  skills: Skill[];
-  query?: string;
-  limit?: number;
-}): SearchableSkill[] {
-  const query = input.query?.trim().toLowerCase();
-  const skills = dedupeSkills(input.workspaceRoot, input.skills);
-  const all = [...SYSTEM_SKILLS, ...skills];
-  const filtered = query
-    ? all.filter((skill) =>
-        [skill.name, skill.description, skill.path].some((value) => value.toLowerCase().includes(query)),
-      )
-    : all;
-  return filtered.slice(0, input.limit ?? 24);
-}
-
-export function resolveWorkflowSkill(input: {
-  workspaceRoot: string;
-  skills: Skill[];
-  nameOrAlias: string;
-}): SearchableSkill | undefined {
-  const name = normalizeSkillName(input.nameOrAlias);
-  return searchWorkflowSkills({
-    workspaceRoot: input.workspaceRoot,
-    skills: input.skills,
-    limit: 200,
-  }).find((skill) => normalizeSkillName(skill.name) === name);
-}
-
-export function skillInstructions(skill: SearchableSkill): string {
-  if (skill.instructions !== undefined) return skill.instructions;
-  if (!skill.filePath) throw new Error(`Skill ${skill.name} has no readable file path.`);
-  return readFileSync(skill.filePath, "utf8");
-}
-
 export async function getWorkflowPlan(stateDir: string, workspaceRoot: string): Promise<WorkflowPlan | undefined> {
-  const state = await readWorkflowState(stateDir, workspaceRoot);
-  return state.plan;
+  const store = new WorkflowStateStore(stateDir, workspaceRoot);
+  try {
+    return store.getPlan();
+  } finally {
+    store.close();
+  }
 }
 
 export async function updateWorkflowPlan(
@@ -209,32 +112,32 @@ export async function updateWorkflowPlan(
   input: Omit<WorkflowPlan, "revision" | "updatedAt"> & { expectedRevision: number },
 ): Promise<WorkflowPlan> {
   validatePlanSteps(input.steps);
-  const state = await readWorkflowState(stateDir, workspaceRoot);
-  const currentRevision = state.plan?.revision ?? 0;
-  if (input.expectedRevision !== currentRevision) {
-    throw new Error(`Plan revision conflict: current revision is ${currentRevision}. Reload get_plan before updating.`);
+  const store = new WorkflowStateStore(stateDir, workspaceRoot);
+  try {
+    return store.updatePlan(input.expectedRevision, (currentRevision) => ({
+      title: input.title,
+      summary: input.summary,
+      scopeIn: input.scopeIn,
+      scopeOut: input.scopeOut,
+      validation: input.validation,
+      risks: input.risks,
+      status: input.status,
+      steps: input.steps,
+      revision: currentRevision + 1,
+      updatedAt: new Date().toISOString(),
+    }));
+  } finally {
+    store.close();
   }
-
-  const plan: WorkflowPlan = {
-    title: input.title,
-    summary: input.summary,
-    scopeIn: input.scopeIn,
-    scopeOut: input.scopeOut,
-    validation: input.validation,
-    risks: input.risks,
-    status: input.status,
-    steps: input.steps,
-    revision: currentRevision + 1,
-    updatedAt: new Date().toISOString(),
-  };
-  state.plan = plan;
-  await writeWorkflowState(stateDir, workspaceRoot, state);
-  return plan;
 }
 
 export async function getWorkflowGoal(stateDir: string, workspaceRoot: string): Promise<WorkflowGoal | undefined> {
-  const state = await readWorkflowState(stateDir, workspaceRoot);
-  return state.goal;
+  const store = new WorkflowStateStore(stateDir, workspaceRoot);
+  try {
+    return store.getGoal();
+  } finally {
+    store.close();
+  }
 }
 
 export async function createWorkflowGoal(
@@ -242,21 +145,21 @@ export async function createWorkflowGoal(
   workspaceRoot: string,
   input: Omit<WorkflowGoal, "revision" | "createdAt" | "updatedAt" | "status"> & { status?: GoalStatus },
 ): Promise<WorkflowGoal> {
-  const state = await readWorkflowState(stateDir, workspaceRoot);
-  if (state.goal && state.goal.status === "active") {
-    throw new Error("An active Goal already exists. Call get_goal and update or archive it before creating a new one.");
+  const store = new WorkflowStateStore(stateDir, workspaceRoot);
+  try {
+    return store.createGoal(() => {
+      const now = new Date().toISOString();
+      return {
+        ...input,
+        status: input.status ?? "active",
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+  } finally {
+    store.close();
   }
-  const now = new Date().toISOString();
-  const goal: WorkflowGoal = {
-    ...input,
-    status: input.status ?? "active",
-    revision: 1,
-    createdAt: now,
-    updatedAt: now,
-  };
-  state.goal = goal;
-  await writeWorkflowState(stateDir, workspaceRoot, state);
-  return goal;
 }
 
 export async function updateWorkflowGoal(
@@ -264,20 +167,17 @@ export async function updateWorkflowGoal(
   workspaceRoot: string,
   input: Partial<Omit<WorkflowGoal, "revision" | "createdAt" | "updatedAt">> & { expectedRevision: number },
 ): Promise<WorkflowGoal> {
-  const state = await readWorkflowState(stateDir, workspaceRoot);
-  if (!state.goal) throw new Error("No current Goal. Call create_goal first.");
-  if (input.expectedRevision !== state.goal.revision) {
-    throw new Error(`Goal revision conflict: current revision is ${state.goal.revision}. Reload get_goal before updating.`);
+  const store = new WorkflowStateStore(stateDir, workspaceRoot);
+  try {
+    return store.updateGoal(input.expectedRevision, (current) => ({
+      ...current,
+      ...definedFields(input),
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    }));
+  } finally {
+    store.close();
   }
-  const goal: WorkflowGoal = {
-    ...state.goal,
-    ...definedFields(input),
-    revision: state.goal.revision + 1,
-    updatedAt: new Date().toISOString(),
-  };
-  state.goal = goal;
-  await writeWorkflowState(stateDir, workspaceRoot, state);
-  return goal;
 }
 
 export async function writeWorkflowReport(input: {
@@ -403,63 +303,6 @@ export function formatGoal(goal: WorkflowGoal | undefined): string {
     "Verification:",
     ...goal.verification.map((item) => `- ${item}`),
   ].filter((line): line is string => line !== undefined).join("\n");
-}
-
-function dedupeSkills(workspaceRoot: string, skills: Skill[]): SearchableSkill[] {
-  const byName = new Map<string, SearchableSkill>();
-  for (const skill of skills) {
-    const item: SearchableSkill = {
-      name: skill.name,
-      description: skill.description,
-      source: classifySkillSource(workspaceRoot, skill.filePath),
-      path: formatPathForPrompt(skill.filePath),
-      filePath: skill.filePath,
-    };
-    const key = normalizeSkillName(skill.name);
-    const previous = byName.get(key);
-    if (!previous || skillPriority(item.source) < skillPriority(previous.source)) {
-      byName.set(key, item);
-    }
-  }
-  return Array.from(byName.values()).sort((a, b) => skillPriority(a.source) - skillPriority(b.source) || a.name.localeCompare(b.name));
-}
-
-function normalizeSkillName(name: string): string {
-  return name.trim().replace(/^\/+/, "").toLowerCase();
-}
-
-function classifySkillSource(workspaceRoot: string, filePath: string): SearchableSkill["source"] {
-  const projectSkills = resolve(workspaceRoot, ".agents", "skills");
-  const globalSkills = resolve(homedir(), ".codex", "skills");
-  if (isPathInsideRoot(filePath, projectSkills)) return "project";
-  if (isPathInsideRoot(filePath, globalSkills)) return "global";
-  return "other";
-}
-
-function skillPriority(source: SearchableSkill["source"]): number {
-  return source === "system" ? 0 : source === "project" ? 1 : source === "global" ? 2 : 3;
-}
-
-interface WorkflowState {
-  plan?: WorkflowPlan;
-  goal?: WorkflowGoal;
-}
-
-async function readWorkflowState(stateDir: string, workspaceRoot: string): Promise<WorkflowState> {
-  const path = workflowStatePath(stateDir, workspaceRoot);
-  if (!existsSync(path)) return {};
-  return JSON.parse(await readFile(path, "utf8")) as WorkflowState;
-}
-
-async function writeWorkflowState(stateDir: string, workspaceRoot: string, state: WorkflowState): Promise<void> {
-  const path = workflowStatePath(stateDir, workspaceRoot);
-  await mkdir(resolve(path, ".."), { recursive: true });
-  await writeFile(path, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-}
-
-function workflowStatePath(stateDir: string, workspaceRoot: string): string {
-  const key = createHash("sha256").update(resolve(workspaceRoot)).digest("hex").slice(0, 24);
-  return resolve(stateDir, "workflow-core", `${key}.json`);
 }
 
 function definedFields<T extends Record<string, unknown>>(input: T): Partial<T> {

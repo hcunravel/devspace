@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import type { ServerConfig } from "./config.js";
+import { readExecutionPolicy, type LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 
 export type LocalAgentStatus = "starting" | "running" | "idle" | "error" | "stopped";
+export type LocalAgentSchedulerKind = "in_process" | "detached";
 
 export interface LocalAgentRecord {
   id: string;
@@ -13,6 +15,10 @@ export interface LocalAgentRecord {
   provider: string;
   model?: string;
   thinking?: string;
+  executionPolicy: LocalAgentExecutionPolicy;
+  runId?: string;
+  schedulerKind?: LocalAgentSchedulerKind;
+  schedulerHandle?: string;
   providerSessionId?: string;
   status: LocalAgentStatus;
   latestResponse?: string;
@@ -28,6 +34,8 @@ export interface CreateLocalAgentRecordInput {
   provider: string;
   model?: string;
   thinking?: string;
+  executionPolicy: LocalAgentExecutionPolicy;
+  runId?: string;
 }
 
 export interface LocalAgentListScope {
@@ -43,6 +51,10 @@ interface LocalAgentRow {
   provider: string;
   model: string | null;
   thinking: string | null;
+  execution_policy: string;
+  run_id: string | null;
+  scheduler_kind: string | null;
+  scheduler_handle: string | null;
   provider_session_id: string | null;
   status: string;
   latest_response: string | null;
@@ -95,6 +107,8 @@ export class LocalAgentStore {
       provider: input.provider,
       model: input.model,
       thinking: input.thinking,
+      executionPolicy: input.executionPolicy,
+      runId: input.runId ?? randomUUID(),
       status: "starting",
       createdAt: now,
       updatedAt: now,
@@ -110,10 +124,14 @@ export class LocalAgentStore {
           provider,
           model,
           thinking,
+          execution_policy,
+          run_id,
+          scheduler_kind,
+          scheduler_handle,
           status,
           created_at,
           updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -123,6 +141,10 @@ export class LocalAgentStore {
         record.provider,
         record.model ?? null,
         record.thinking ?? null,
+        record.executionPolicy,
+        record.runId ?? null,
+        null,
+        null,
         record.status,
         record.createdAt,
         record.updatedAt,
@@ -171,6 +193,10 @@ export class LocalAgentStore {
           provider = ?,
           model = ?,
           thinking = ?,
+          execution_policy = ?,
+          run_id = ?,
+          scheduler_kind = ?,
+          scheduler_handle = ?,
           provider_session_id = ?,
           status = ?,
           latest_response = ?,
@@ -185,6 +211,10 @@ export class LocalAgentStore {
         updated.provider,
         updated.model ?? null,
         updated.thinking ?? null,
+        updated.executionPolicy,
+        updated.runId ?? null,
+        updated.schedulerKind ?? null,
+        updated.schedulerHandle ?? null,
         updated.providerSessionId ?? null,
         updated.status,
         updated.latestResponse ?? null,
@@ -200,11 +230,97 @@ export class LocalAgentStore {
     this.database.close();
   }
 
+  beginRun(
+    id: string,
+    input: {
+      runId: string;
+      model?: string;
+      thinking?: string;
+      executionPolicy: LocalAgentExecutionPolicy;
+    },
+  ): LocalAgentRecord {
+    const now = new Date().toISOString();
+    const result = this.database.sqlite.prepare(
+      `update local_agent_sessions set
+        status = 'starting', run_id = ?, scheduler_kind = null, scheduler_handle = null,
+        model = ?, thinking = ?, execution_policy = ?, latest_response = null, error = null, updated_at = ?
+       where id = ? and status not in ('starting', 'running')`,
+    ).run(input.runId, input.model ?? null, input.thinking ?? null, input.executionPolicy, now, id);
+    if (result.changes !== 1) throw new Error(`Subagent ${id} is already starting or running.`);
+    return this.getRequired(id);
+  }
+
+  claimRun(
+    id: string,
+    runId: string,
+    schedulerKind: LocalAgentSchedulerKind,
+    schedulerHandle: string,
+  ): LocalAgentRecord {
+    const now = new Date().toISOString();
+    const result = this.database.sqlite.prepare(
+      `update local_agent_sessions set
+        status = 'running', scheduler_kind = ?, scheduler_handle = ?, updated_at = ?
+       where id = ? and run_id = ? and status = 'starting'`,
+    ).run(schedulerKind, schedulerHandle, now, id, runId);
+    if (result.changes !== 1) throw new Error(`Subagent run conflict while claiming ${id}/${runId}.`);
+    return this.getRequired(id);
+  }
+
+  completeRun(
+    id: string,
+    runId: string,
+    input: { providerSessionId?: string; latestResponse: string },
+  ): LocalAgentRecord {
+    const now = new Date().toISOString();
+    const result = this.database.sqlite.prepare(
+      `update local_agent_sessions set
+        status = 'idle', provider_session_id = ?, latest_response = ?, error = null, updated_at = ?
+       where id = ? and run_id = ? and status = 'running'`,
+    ).run(input.providerSessionId ?? null, input.latestResponse, now, id, runId);
+    if (result.changes !== 1) throw new Error(`Subagent run conflict while completing ${id}/${runId}.`);
+    return this.getRequired(id);
+  }
+
+  failRun(id: string, runId: string, error: string): LocalAgentRecord {
+    const now = new Date().toISOString();
+    const result = this.database.sqlite.prepare(
+      `update local_agent_sessions set status = 'error', error = ?, updated_at = ?
+       where id = ? and run_id = ? and status in ('starting', 'running')`,
+    ).run(error, now, id, runId);
+    if (result.changes !== 1) throw new Error(`Subagent run conflict while failing ${id}/${runId}.`);
+    return this.getRequired(id);
+  }
+
+  listActive(scope: LocalAgentListScope = {}): LocalAgentRecord[] {
+    return this.list(scope).filter((record) => record.status === "starting" || record.status === "running");
+  }
+
+  recoverInterruptedInProcess(currentBootId: string): LocalAgentRecord[] {
+    const active = this.listActive().filter(
+      (record) => record.status === "running"
+        && record.schedulerKind === "in_process"
+        && record.schedulerHandle !== currentBootId,
+    );
+    return active.map((record) => this.failRun(record.id, record.runId!, "In-process scheduler stopped before the run completed."));
+  }
+
+  recoverStaleStarting(olderThan: Date): LocalAgentRecord[] {
+    return this.listActive()
+      .filter((record) => record.status === "starting" && new Date(record.updatedAt) < olderThan)
+      .map((record) => this.failRun(record.id, record.runId!, "Scheduler did not claim the run before the dispatch deadline."));
+  }
+
   private getById(id: string): LocalAgentRecord | undefined {
     const row = this.database.sqlite
       .prepare("select * from local_agent_sessions where id = ?")
       .get(id) as LocalAgentRow | undefined;
     return row ? rowToLocalAgentRecord(row) : undefined;
+  }
+
+  private getRequired(id: string): LocalAgentRecord {
+    const record = this.getById(id);
+    if (!record) throw new Error(`Unknown subagent id: ${id}`);
+    return record;
   }
 }
 
@@ -221,6 +337,10 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     provider: row.provider,
     model: row.model ?? undefined,
     thinking: row.thinking ?? undefined,
+    executionPolicy: readExecutionPolicy(row.execution_policy),
+    runId: row.run_id ?? undefined,
+    schedulerKind: readSchedulerKind(row.scheduler_kind),
+    schedulerHandle: row.scheduler_handle ?? undefined,
     providerSessionId: row.provider_session_id ?? undefined,
     status: readStatus(row.status),
     latestResponse: row.latest_response ?? undefined,
@@ -228,6 +348,10 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function readSchedulerKind(value: string | null): LocalAgentSchedulerKind | undefined {
+  return value === "in_process" || value === "detached" ? value : undefined;
 }
 
 function readStatus(status: string): LocalAgentStatus {

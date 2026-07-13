@@ -15,6 +15,7 @@ import {
   unifiedWorkspaceInstruction,
 } from "./unified-capabilities.js";
 import { WorkspaceRegistry } from "./workspaces.js";
+import { enabledToolNames } from "./tool-catalog.js";
 
 const root = await mkdtemp(join(tmpdir(), "devspace-unified-lab-test-"));
 const workspaceRoot = join(root, "workspace");
@@ -56,13 +57,11 @@ const config: ServerConfig = {
 assert.equal(directWorkspaceToolsEnabled(config), true);
 const capabilities = unifiedWorkspaceCapabilities(config);
 assert.deepEqual(capabilities.directTools, ["read", "edit", "write", "bash", "grep", "glob", "ls"]);
-assert.equal(capabilities.delegation.explicitOnly, true);
-assert.equal(capabilities.delegation.automatic, false);
+assert.equal(capabilities.delegation.explicitOnly, false);
+assert.equal(capabilities.delegation.automatic, true);
 assert.equal(capabilities.delegation.providersEnabled, false);
-assert.match(unifiedWorkspaceInstruction(config), /Audit:/);
-assert.match(unifiedWorkspaceInstruction(config), /Direct Implementation:/);
-assert.match(unifiedWorkspaceInstruction(config), /Delegated Implementation:/);
-assert.match(unifiedWorkspaceInstruction(config), /Never start codex-worker/);
+assert.match(unifiedWorkspaceInstruction(config), /prepare_work/);
+assert.match(unifiedWorkspaceInstruction(config), /Skills silently/);
 
 assert.equal(restrictedShellBlockReason("pwd"), undefined);
 assert.equal(restrictedShellBlockReason("git status --short --branch"), undefined);
@@ -98,6 +97,11 @@ function resultText(result: unknown): string {
     .join("\n");
 }
 
+function controlData(result: unknown): Record<string, unknown> {
+  const structured = (result as { structuredContent?: unknown }).structuredContent as Record<string, unknown>;
+  return structured.data as Record<string, unknown>;
+}
+
 async function callExpectError(name: string, args: Record<string, unknown>): Promise<string> {
   try {
     const result = await client.callTool({ name, arguments: args });
@@ -114,6 +118,7 @@ try {
 
   const toolList = await client.listTools();
   const toolNames = toolList.tools.map((tool) => tool.name);
+  assert.deepEqual([...toolNames].sort(), enabledToolNames(config).sort());
   for (const expected of [
     "open_workspace",
     "read",
@@ -122,6 +127,7 @@ try {
     "bash",
     "get_plan",
     "update_plan",
+    "prepare_work",
     "create_codex_task",
     "create_acceptance_report",
     "commit_accepted_task",
@@ -136,15 +142,69 @@ try {
     name: "open_workspace",
     arguments: { path: workspaceRoot },
   });
-  assert.equal(opened.isError, undefined);
+  assert.equal(opened.isError, undefined, resultText(opened));
   const openedStructured = opened.structuredContent as Record<string, unknown>;
   const workspaceId = String(openedStructured.workspaceId);
   const openedCapabilities = openedStructured.capabilities as UnifiedCapabilityResult;
   assert.deepEqual(openedCapabilities.directTools, capabilities.directTools);
-  assert.equal(openedCapabilities.delegation.explicitOnly, true);
-  assert.equal(openedCapabilities.delegation.automatic, false);
-  assert.match(resultText(opened), /Execution modes: Audit, Design, Direct Implementation, Delegated Implementation/);
-  assert.match(resultText(opened), /Delegation: explicit only/);
+  assert.equal(openedCapabilities.delegation.explicitOnly, false);
+  assert.equal(openedCapabilities.delegation.automatic, true);
+  assert.doesNotMatch(resultText(opened), /Available skills|Execution modes/);
+
+  const proposedWork = controlData(await client.callTool({
+    name: "prepare_work",
+    arguments: { workspaceId, request: "建立健康管理系统", intent: "design", result: "建立健康管理系统" },
+  }));
+  assert.equal(proposedWork.outcome, "confirmation_required");
+
+  const productLine = controlData(await client.callTool({
+    name: "create_product_line",
+    arguments: { slug: "mcp-flow", name: "MCP Flow", workspaceId },
+  }));
+  const productLineId = String(productLine.id);
+  const goalResult = await client.callTool({
+    name: "create_goal",
+    arguments: { productLineId, objective: "Cross-conversation delivery", scopeIn: [], scopeOut: [], successCriteria: [], verification: [], stopConditions: [] },
+  });
+  const goal = (goalResult.structuredContent as Record<string, unknown>).goal as Record<string, unknown>;
+  const milestone = controlData(await client.callTool({
+    name: "create_milestone",
+    arguments: { productLineId, goalId: String(goal.id), title: "M1", outcome: "Resumable task", status: "active" },
+  }));
+  const planResult = await client.callTool({
+    name: "update_plan",
+    arguments: { milestoneId: String(milestone.id), expectedRevision: 0, title: "M1 plan", scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active", steps: [{ step: "Implement", status: "in_progress" }] },
+  });
+  const plan = (planResult.structuredContent as Record<string, unknown>).plan as Record<string, unknown>;
+  const task = controlData(await client.callTool({
+    name: "create_task",
+    arguments: { planId: String(plan.id), title: "Implement" },
+  }));
+  const workSession = controlData(await client.callTool({
+    name: "start_work_session",
+    arguments: { taskId: String(task.id), workspaceId, mode: "writer" },
+  }));
+  const unownedWrite = await callExpectError("write", { workspaceId, path: "unowned.txt", content: "blocked\n" });
+  assert.match(unownedWrite, /active workflow Writer/);
+  const ownedWrite = await client.callTool({
+    name: "write", arguments: { workspaceId, workSessionId: String(workSession.id), path: "owned.txt", content: "ok\n" },
+  });
+  assert.equal(ownedWrite.isError, undefined);
+  await client.callTool({ name: "handoff_session", arguments: { workSessionId: String(workSession.id), completed: ["write"] } });
+  const resumed = controlData(await client.callTool({ name: "resume_task", arguments: { taskId: String(task.id), workspaceId } }));
+  assert.equal((resumed.task as Record<string, unknown>).id, task.id);
+  assert.ok((resumed.checkpoint as Record<string, unknown>).id);
+  await client.callTool({
+    name: "handoff_session",
+    arguments: { workSessionId: String((resumed.session as Record<string, unknown>).id), remaining: ["future work"] },
+  });
+
+  const activatedPlan = await client.callTool({
+    name: "run_skill",
+    arguments: { workspaceId, skill: "/plan", topic: "the next milestone" },
+  });
+  assert.equal(activatedPlan.isError, undefined);
+  assert.match(resultText(activatedPlan), /Activated skill: plan/);
 
   // Direct tools work even when subagents are disabled, proving that direct
   // implementation does not depend on or silently invoke a provider.
@@ -211,6 +271,38 @@ try {
   await server.close();
   processSessions.shutdown();
   await rm(root, { recursive: true, force: true });
+}
+
+for (const toolMode of ["minimal", "codex"] as const) {
+  const modeRoot = await mkdtemp(join(tmpdir(), `devspace-catalog-${toolMode}-`));
+  const modeConfig: ServerConfig = {
+    ...config,
+    toolMode,
+    readOnlyLab: false,
+    stateDir: join(modeRoot, "state"),
+    allowedRoots: [modeRoot],
+  };
+  const modeProcesses = new ProcessSessionManager();
+  const modeServer = createMcpServer(
+    modeConfig,
+    new WorkspaceRegistry(modeConfig),
+    createReviewCheckpointManager(),
+    modeProcesses,
+    [],
+  );
+  const modeClient = new Client({ name: `catalog-${toolMode}`, version: "1.0.0" });
+  const [modeClientTransport, modeServerTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await modeServer.connect(modeServerTransport);
+    await modeClient.connect(modeClientTransport);
+    const actual = (await modeClient.listTools()).tools.map((tool) => tool.name).sort();
+    assert.deepEqual(actual, enabledToolNames(modeConfig).sort());
+  } finally {
+    await modeClient.close();
+    await modeServer.close();
+    modeProcesses.shutdown();
+    await rm(modeRoot, { recursive: true, force: true });
+  }
 }
 
 interface UnifiedCapabilityResult {

@@ -44,6 +44,7 @@ const runtime = new CodexSdkLocalAgentRuntime(codex);
 const readOnly = await runtime.run({
   prompt: "inspect only",
   workspace: "/tmp/project",
+  executionPolicy: "read_only",
 });
 
 assert.equal(readOnly.provider, "codex");
@@ -61,7 +62,7 @@ assert.deepEqual(codex.started[0], {
 await runtime.run({
   prompt: "make change",
   workspace: "/tmp/project",
-  writeMode: "allowed",
+  executionPolicy: "workspace_write",
   model: "gpt-5.4",
   thinking: "high",
 });
@@ -78,7 +79,7 @@ const resumed = await runtime.run({
   prompt: "continue",
   workspace: "/tmp/project",
   providerSessionId: "existing-thread",
-  writeMode: "full_access",
+  executionPolicy: "full_access",
 });
 
 assert.equal(resumed.providerSessionId, "resumed-thread");

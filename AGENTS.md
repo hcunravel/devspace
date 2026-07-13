@@ -31,3 +31,21 @@ Core constraints:
 - Prefer explicit, inspectable tool calls over autonomous local agent loops.
 - Keep the first version small enough to validate with real ChatGPT/Claude MCP
   clients before adding UI or workflow features.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and PRDs live in this repository's GitHub Issues. See
+`docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the five canonical triage labels documented in
+`docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This is a single-context repository. Read `CONTEXT.md` and relevant ADRs under
+`docs/adr/` before architecture, diagnosis, or test-design work. See
+`docs/agents/domain.md`.
