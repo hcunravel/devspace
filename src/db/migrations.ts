@@ -42,6 +42,11 @@ const migrations: Migration[] = [
     name: "workflow-control-plane",
     up: migrateWorkflowControlPlane,
   },
+  {
+    version: 8,
+    name: "local-agent-workflow-lineage",
+    up: migrateLocalAgentWorkflowLineage,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -207,6 +212,13 @@ function migrateLocalAgentRunLifecycle(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "local_agent_sessions", "run_id", "text");
   addColumnIfMissing(sqlite, "local_agent_sessions", "scheduler_kind", "text");
   addColumnIfMissing(sqlite, "local_agent_sessions", "scheduler_handle", "text");
+}
+
+function migrateLocalAgentWorkflowLineage(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "local_agent_sessions", "parent_agent_id", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "purpose", "text");
+  sqlite.exec(`create index if not exists local_agent_sessions_parent_idx
+    on local_agent_sessions(parent_agent_id, created_at)`);
 }
 
 function migrateDurableWorkflowState(sqlite: Database.Database): void {

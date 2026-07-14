@@ -28,10 +28,25 @@ export const TOOL_NAMES = {
 export interface ToolCatalogEntry {
   name: string;
   category: ToolCategory;
-  enabled(config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab">): boolean;
+  enabled(config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode">): boolean;
 }
 
 const always = () => true;
+const compactWorkflowTools = new Set<string>([
+  TOOL_NAMES.workflow.prepareWork,
+  TOOL_NAMES.workflow.runSkill,
+  TOOL_NAMES.workflow.getPlan,
+  TOOL_NAMES.workflow.getGoal,
+  TOOL_NAMES.workflow.writeReport,
+  TOOL_NAMES.workflow.createAcceptance,
+  TOOL_NAMES.workflow.commitAccepted,
+  TOOL_NAMES.workflow.createCodexTask,
+]);
+const compactDelegationTools = new Set<string>([
+  TOOL_NAMES.delegation.checkQuota,
+  TOOL_NAMES.delegation.run,
+  TOOL_NAMES.delegation.show,
+]);
 const entries: ToolCatalogEntry[] = [
   { name: TOOL_NAMES.workspace.open, category: "workspace", enabled: always },
   { name: TOOL_NAMES.direct.read, category: "direct", enabled: always },
@@ -45,8 +60,18 @@ const entries: ToolCatalogEntry[] = [
   { name: TOOL_NAMES.direct.execCommand, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
   { name: TOOL_NAMES.direct.writeStdin, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
   { name: TOOL_NAMES.direct.showChanges, category: "direct", enabled: (config) => config.widgets === "changes" },
-  ...Object.values(TOOL_NAMES.workflow).map((name) => ({ name, category: "workflow" as const, enabled: always })),
-  ...Object.values(TOOL_NAMES.delegation).map((name) => ({ name, category: "delegation" as const, enabled: always })),
+  ...Object.values(TOOL_NAMES.workflow).map((name) => ({
+    name,
+    category: "workflow" as const,
+    enabled: (config: Pick<ServerConfig, "workflowToolMode">) =>
+      config.workflowToolMode === "advanced" || compactWorkflowTools.has(name),
+  })),
+  ...Object.values(TOOL_NAMES.delegation).map((name) => ({
+    name,
+    category: "delegation" as const,
+    enabled: (config: Pick<ServerConfig, "workflowToolMode">) =>
+      config.workflowToolMode === "advanced" || compactDelegationTools.has(name),
+  })),
 ];
 
 export const TOOL_CATALOG: readonly ToolCatalogEntry[] = entries;
@@ -56,7 +81,7 @@ export function catalogToolNames(category: ToolCategory): string[] {
 }
 
 export function enabledToolNames(
-  config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab">,
+  config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode">,
   category?: ToolCategory,
 ): string[] {
   return entries

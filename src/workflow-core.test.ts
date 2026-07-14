@@ -161,6 +161,20 @@ try {
     /Invalid legacy workflow state/,
   );
 
+  const uniqueReportRoot = join(root, "unique-reports");
+  const firstPlanReport = await writeWorkflowReport({
+    workspaceRoot: uniqueReportRoot,
+    type: "plan",
+    topic: "Doc only summary",
+    content: "## Codex Task\n\nDocumentation only.",
+  });
+  const secondPlanReport = await writeWorkflowReport({
+    workspaceRoot: uniqueReportRoot,
+    type: "plan",
+    topic: "Doc only summary",
+    content: "## Codex Task\n\nDocumentation only, second run.",
+  });
+  assert.notEqual(firstPlanReport.path, secondPlanReport.path);
   await writeWorkflowReport({
     workspaceRoot,
     type: "plan",

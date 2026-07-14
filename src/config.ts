@@ -7,6 +7,7 @@ import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles } from "./user-
 
 export type ToolMode = "minimal" | "full" | "codex";
 export type WidgetMode = "off" | "changes" | "full";
+export type WorkflowToolMode = "compact" | "advanced";
 const DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 const DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
@@ -18,6 +19,7 @@ export interface ServerConfig {
   allowedHosts: string[];
   publicBaseUrl: string;
   toolMode: ToolMode;
+  workflowToolMode: WorkflowToolMode;
   widgets: WidgetMode;
   stateDir: string;
   worktreeRoot: string;
@@ -28,6 +30,11 @@ export interface ServerConfig {
   subagents: boolean;
   agentDir: string;
   readOnlyLab: boolean;
+  mcpSessionIdleTimeoutMs: number;
+  mcpSessionCleanupIntervalMs: number;
+  mcpSessionMax: number;
+  localAgentRetentionDays: number;
+  localAgentMaxRecords: number;
   logging: LoggingConfig;
 }
 
@@ -91,6 +98,12 @@ function parseToolMode(env: NodeJS.ProcessEnv): ToolMode {
     return parseBoolean(env.DEVSPACE_MINIMAL_TOOLS) ? "minimal" : "full";
   }
   return "minimal";
+}
+
+function parseWorkflowToolMode(value: string | undefined): WorkflowToolMode {
+  if (!value || value === "compact") return "compact";
+  if (value === "advanced") return "advanced";
+  throw new Error(`Invalid DEVSPACE_WORKFLOW_TOOLS: ${value}`);
 }
 
 function parseLogLevel(value: string | undefined): LogLevel {
@@ -188,7 +201,10 @@ function parseOAuthConfig(env: NodeJS.ProcessEnv, ownerToken: string | undefined
   };
 }
 
-function defaultStateDir(): string {
+function defaultStateDir(env: NodeJS.ProcessEnv): string {
+  if (env.DEVSPACE_CONFIG_DIR) {
+    return join(resolve(expandHomePath(env.DEVSPACE_CONFIG_DIR)), "state");
+  }
   return join(homedir(), ".local", "share", "devspace");
 }
 
@@ -224,8 +240,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     allowedHosts: parseAllowedHosts(env.DEVSPACE_ALLOWED_HOSTS, derivedAllowedHosts),
     publicBaseUrl,
     toolMode: parseToolMode(env),
+    workflowToolMode: parseWorkflowToolMode(env.DEVSPACE_WORKFLOW_TOOLS),
     widgets: parseWidgetMode(env.DEVSPACE_WIDGETS),
-    stateDir: resolve(expandHomePath(env.DEVSPACE_STATE_DIR ?? files.config.stateDir ?? defaultStateDir())),
+    stateDir: resolve(expandHomePath(env.DEVSPACE_STATE_DIR ?? files.config.stateDir ?? defaultStateDir(env))),
     worktreeRoot: resolve(expandHomePath(env.DEVSPACE_WORKTREE_ROOT ?? files.config.worktreeRoot ?? defaultWorktreeRoot())),
     skillsEnabled: env.DEVSPACE_SKILLS === undefined ? true : parseBoolean(env.DEVSPACE_SKILLS),
     skillPaths: parsePathList(env.DEVSPACE_SKILL_PATHS),
@@ -237,6 +254,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         : parseBoolean(env.DEVSPACE_SUBAGENTS),
     agentDir: resolve(expandHomePath(env.DEVSPACE_AGENT_DIR ?? files.config.agentDir ?? defaultAgentDir())),
     readOnlyLab: parseBoolean(env.DEVSPACE_READ_ONLY_LAB),
+    mcpSessionIdleTimeoutMs: parsePositiveInteger(
+      env.DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS,
+      10 * 60 * 1_000,
+      "DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS",
+    ),
+    mcpSessionCleanupIntervalMs: parsePositiveInteger(
+      env.DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS,
+      60 * 1_000,
+      "DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS",
+    ),
+    mcpSessionMax: parsePositiveInteger(env.DEVSPACE_MCP_SESSION_MAX, 128, "DEVSPACE_MCP_SESSION_MAX"),
+    localAgentRetentionDays: parsePositiveInteger(
+      env.DEVSPACE_AGENT_RETENTION_DAYS,
+      30,
+      "DEVSPACE_AGENT_RETENTION_DAYS",
+    ),
+    localAgentMaxRecords: parsePositiveInteger(
+      env.DEVSPACE_AGENT_MAX_RECORDS,
+      500,
+      "DEVSPACE_AGENT_MAX_RECORDS",
+    ),
     logging: parseLoggingConfig(env),
   };
 }

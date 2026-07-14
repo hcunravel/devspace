@@ -184,21 +184,24 @@ export function assessCodexQuota(input: {
   thinking?: string;
 }): CodexQuotaAssessment {
   const demand = estimateCodexTaskDemand(input);
-  const primary = input.snapshot.primary;
-  const secondary = input.snapshot.secondary;
-  if (!primary || !secondary) {
+  const windows = classifyRateLimitWindows(input.snapshot);
+  if (!windows.fiveHour && !windows.weekly) {
     return {
       verdict: "UNAVAILABLE",
       source: "unavailable",
       model: input.model,
       thinking: input.thinking,
       demand,
-      reasons: ["Codex did not return both the five-hour and weekly rate-limit windows."],
+      reasons: ["Codex did not return a usable rate-limit window."],
     };
   }
 
-  const primaryRemaining = clampPercent(100 - primary.usedPercent);
-  const secondaryRemaining = clampPercent(100 - secondary.usedPercent);
+  const primaryRemaining = windows.fiveHour
+    ? clampPercent(100 - windows.fiveHour.usedPercent)
+    : undefined;
+  const secondaryRemaining = windows.weekly
+    ? clampPercent(100 - windows.weekly.usedPercent)
+    : undefined;
   const reasons: string[] = [];
   let verdict: CodexQuotaAssessment["verdict"] = "READY";
 
@@ -206,23 +209,27 @@ export function assessCodexQuota(input: {
     verdict = "BLOCKED";
     reasons.push(`Codex reports a reached rate limit: ${input.snapshot.rateLimitReachedType}.`);
   }
-  if (primaryRemaining < demand.requiredPrimaryRemainingPercent) {
+  if (primaryRemaining !== undefined && primaryRemaining < demand.requiredPrimaryRemainingPercent) {
     verdict = "BLOCKED";
     reasons.push(`Five-hour quota has ${primaryRemaining}% remaining; this task reserves ${demand.requiredPrimaryRemainingPercent}%.`);
   }
-  if (secondaryRemaining < demand.requiredSecondaryRemainingPercent) {
+  if (secondaryRemaining !== undefined && secondaryRemaining < demand.requiredSecondaryRemainingPercent) {
     verdict = "BLOCKED";
     reasons.push(`Weekly quota has ${secondaryRemaining}% remaining; this task reserves ${demand.requiredSecondaryRemainingPercent}%.`);
   }
   if (verdict === "READY" && (
-    primaryRemaining < demand.requiredPrimaryRemainingPercent + 10 ||
-    secondaryRemaining < demand.requiredSecondaryRemainingPercent + 10
+    (primaryRemaining !== undefined && primaryRemaining < demand.requiredPrimaryRemainingPercent + 10) ||
+    (secondaryRemaining !== undefined && secondaryRemaining < demand.requiredSecondaryRemainingPercent + 10)
   )) {
     verdict = "CAUTION";
     reasons.push("Quota is above the hard reserve but leaves less than a 10% safety margin.");
   }
   if (verdict === "READY") {
-    reasons.push("Both Codex quota windows exceed the conservative task reserve and safety margin.");
+    reasons.push(
+      windows.fiveHour && windows.weekly
+        ? "Both Codex quota windows exceed the conservative task reserve and safety margin."
+        : "The available Codex quota window exceeds the conservative task reserve and safety margin.",
+    );
   }
 
   return {
@@ -230,15 +237,42 @@ export function assessCodexQuota(input: {
     source: "codex-app-server",
     model: input.model,
     thinking: input.thinking,
-    primaryUsedPercent: primary.usedPercent,
+    primaryUsedPercent: windows.fiveHour?.usedPercent,
     primaryRemainingPercent: primaryRemaining,
-    primaryResetsAt: primary.resetsAt,
-    secondaryUsedPercent: secondary.usedPercent,
+    primaryResetsAt: windows.fiveHour?.resetsAt,
+    secondaryUsedPercent: windows.weekly?.usedPercent,
     secondaryRemainingPercent: secondaryRemaining,
-    secondaryResetsAt: secondary.resetsAt,
+    secondaryResetsAt: windows.weekly?.resetsAt,
     demand,
     reasons,
   };
+}
+
+function classifyRateLimitWindows(snapshot: CodexRateLimitSnapshot): {
+  fiveHour?: RateLimitWindow;
+  weekly?: RateLimitWindow;
+} {
+  const result: { fiveHour?: RateLimitWindow; weekly?: RateLimitWindow } = {};
+  const entries = [snapshot.primary, snapshot.secondary].filter(
+    (window): window is RateLimitWindow => Boolean(window) && Number.isFinite(window?.usedPercent),
+  );
+
+  for (const window of entries) {
+    if (window.windowDurationMins === 300) result.fiveHour = window;
+    if (window.windowDurationMins === 10_080) result.weekly = window;
+  }
+
+  if (!result.fiveHour && snapshot.primary && snapshot.primary.windowDurationMins == null) {
+    result.fiveHour = snapshot.primary;
+  }
+  if (!result.weekly && snapshot.secondary && snapshot.secondary.windowDurationMins == null) {
+    result.weekly = snapshot.secondary;
+  }
+  if (!result.fiveHour && !result.weekly && entries.length === 1) {
+    result.weekly = entries[0];
+  }
+
+  return result;
 }
 
 export async function checkCodexQuota(input: {

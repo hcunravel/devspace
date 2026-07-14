@@ -37,6 +37,8 @@ export interface StartLocalAgentSessionInput {
   model?: string;
   thinking?: string;
   executionPolicy?: LocalAgentExecutionPolicy;
+  parentAgentId?: string;
+  purpose?: LocalAgentRecord["purpose"];
 }
 
 interface LocalAgentSessionRunnerDependencies {
@@ -207,6 +209,8 @@ export class LocalAgentSessionRunner {
         model: target.model,
         thinking: target.thinking,
         executionPolicy,
+        parentAgentId: input.parentAgentId,
+        purpose: input.purpose,
         runId: randomUUID(),
       });
     } finally {

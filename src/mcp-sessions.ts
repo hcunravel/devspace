@@ -61,6 +61,22 @@ export class McpSessionRegistry<TTransport extends ClosableMcpTransport> {
     return closeSessions(idleSessions);
   }
 
+  async closeExcess(maxSessions: number): Promise<McpSessionCloseResult[]> {
+    const excessCount = Math.max(0, this.sessions.size - maxSessions);
+    if (excessCount === 0) return [];
+
+    const oldest = Array.from(this.sessions, ([sessionId, entry]) => ({
+      sessionId,
+      transport: entry.transport,
+      lastActivityAt: entry.lastActivityAt,
+    }))
+      .sort((left, right) => left.lastActivityAt - right.lastActivityAt)
+      .slice(0, excessCount);
+
+    for (const entry of oldest) this.sessions.delete(entry.sessionId);
+    return closeSessions(oldest);
+  }
+
   async closeAll(): Promise<McpSessionCloseResult[]> {
     const sessions = Array.from(this.sessions, ([sessionId, entry]) => ({
       sessionId,

@@ -38,6 +38,12 @@ npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Owner password for OAuth approval. Must be at least 16 characters. |
 | `DEVSPACE_WORKTREE_ROOT` | Directory for managed Git worktrees. Defaults to `~/.devspace/worktrees`. |
 | `DEVSPACE_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/devspace`. |
+| `DEVSPACE_WORKFLOW_TOOLS` | `compact` by default; use `advanced` for low-level workflow lifecycle tools. |
+| `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `600000`. |
+| `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `60000`. |
+| `DEVSPACE_MCP_SESSION_MAX` | Hard cap for active MCP transports. Defaults to `128`. |
+| `DEVSPACE_AGENT_RETENTION_DAYS` | Terminal local-agent record retention. Defaults to `30`. |
+| `DEVSPACE_AGENT_MAX_RECORDS` | Maximum retained terminal local-agent records. Defaults to `500`. |
 
 ## OAuth
 
@@ -71,6 +77,10 @@ MCP clients discover metadata from:
 `DEVSPACE_TOOL_MODE` is unset: `1` selects `minimal` and `0` selects `full`.
 The `codex` mode must be selected through `DEVSPACE_TOOL_MODE` and always uses
 its fixed short tool names regardless of `DEVSPACE_TOOL_NAMING`.
+
+`DEVSPACE_WORKFLOW_TOOLS=compact` hides low-level Product Line, Goal,
+Milestone, Task, Work Session, checkpoint, and handoff controls from the model
+while keeping them durable in SQLite. Use `advanced` for troubleshooting.
 
 Codex-mode commands run without a PTY by default. Set `tty: true` on
 `exec_command` for interactive terminal programs. PTY support uses the optional

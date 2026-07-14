@@ -16,6 +16,8 @@ export interface LocalAgentRecord {
   model?: string;
   thinking?: string;
   executionPolicy: LocalAgentExecutionPolicy;
+  parentAgentId?: string;
+  purpose?: "implementation" | "acceptance" | "repair" | "exploration";
   runId?: string;
   schedulerKind?: LocalAgentSchedulerKind;
   schedulerHandle?: string;
@@ -35,6 +37,8 @@ export interface CreateLocalAgentRecordInput {
   model?: string;
   thinking?: string;
   executionPolicy: LocalAgentExecutionPolicy;
+  parentAgentId?: string;
+  purpose?: LocalAgentRecord["purpose"];
   runId?: string;
 }
 
@@ -52,6 +56,8 @@ interface LocalAgentRow {
   model: string | null;
   thinking: string | null;
   execution_policy: string;
+  parent_agent_id: string | null;
+  purpose: string | null;
   run_id: string | null;
   scheduler_kind: string | null;
   scheduler_handle: string | null;
@@ -108,6 +114,8 @@ export class LocalAgentStore {
       model: input.model,
       thinking: input.thinking,
       executionPolicy: input.executionPolicy,
+      parentAgentId: input.parentAgentId,
+      purpose: input.purpose,
       runId: input.runId ?? randomUUID(),
       status: "starting",
       createdAt: now,
@@ -125,13 +133,15 @@ export class LocalAgentStore {
           model,
           thinking,
           execution_policy,
+          parent_agent_id,
+          purpose,
           run_id,
           scheduler_kind,
           scheduler_handle,
           status,
           created_at,
           updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -142,6 +152,8 @@ export class LocalAgentStore {
         record.model ?? null,
         record.thinking ?? null,
         record.executionPolicy,
+        record.parentAgentId ?? null,
+        record.purpose ?? null,
         record.runId ?? null,
         null,
         null,
@@ -194,6 +206,8 @@ export class LocalAgentStore {
           model = ?,
           thinking = ?,
           execution_policy = ?,
+          parent_agent_id = ?,
+          purpose = ?,
           run_id = ?,
           scheduler_kind = ?,
           scheduler_handle = ?,
@@ -212,6 +226,8 @@ export class LocalAgentStore {
         updated.model ?? null,
         updated.thinking ?? null,
         updated.executionPolicy,
+        updated.parentAgentId ?? null,
+        updated.purpose ?? null,
         updated.runId ?? null,
         updated.schedulerKind ?? null,
         updated.schedulerHandle ?? null,
@@ -295,6 +311,27 @@ export class LocalAgentStore {
     return this.list(scope).filter((record) => record.status === "starting" || record.status === "running");
   }
 
+  listChildren(parentAgentId: string): LocalAgentRecord[] {
+    return (this.database.sqlite.prepare(
+      "select * from local_agent_sessions where parent_agent_id = ? order by created_at",
+    ).all(parentAgentId) as LocalAgentRow[]).map(rowToLocalAgentRecord);
+  }
+
+  pruneCompleted(input: { olderThan: Date; maxRecords: number }): number {
+    const terminal = "status in ('idle', 'error', 'stopped')";
+    const expired = this.database.sqlite.prepare(
+      `delete from local_agent_sessions where ${terminal} and updated_at < ?`,
+    ).run(input.olderThan.toISOString()).changes;
+    const overflow = this.database.sqlite.prepare(
+      `select id from local_agent_sessions where ${terminal}
+       order by updated_at desc limit -1 offset ?`,
+    ).all(input.maxRecords) as Array<{ id: string }>;
+    let overflowDeleted = 0;
+    const remove = this.database.sqlite.prepare("delete from local_agent_sessions where id = ?");
+    for (const row of overflow) overflowDeleted += remove.run(row.id).changes;
+    return expired + overflowDeleted;
+  }
+
   recoverInterruptedInProcess(currentBootId: string): LocalAgentRecord[] {
     const active = this.listActive().filter(
       (record) => record.status === "running"
@@ -338,6 +375,8 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     model: row.model ?? undefined,
     thinking: row.thinking ?? undefined,
     executionPolicy: readExecutionPolicy(row.execution_policy),
+    parentAgentId: row.parent_agent_id ?? undefined,
+    purpose: readPurpose(row.purpose),
     runId: row.run_id ?? undefined,
     schedulerKind: readSchedulerKind(row.scheduler_kind),
     schedulerHandle: row.scheduler_handle ?? undefined,
@@ -348,6 +387,11 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function readPurpose(value: string | null): LocalAgentRecord["purpose"] {
+  if (value === "implementation" || value === "acceptance" || value === "repair" || value === "exploration") return value;
+  return undefined;
 }
 
 function readSchedulerKind(value: string | null): LocalAgentSchedulerKind | undefined {

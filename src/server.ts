@@ -15,7 +15,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import {
   registerAppResource,
-  registerAppTool,
+  registerAppTool as registerExtAppTool,
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import express from "express";
@@ -69,10 +69,14 @@ import {
   createLocalAgentStore,
   type LocalAgentRecord,
 } from "./local-agent-store.js";
-import { LocalAgentSessionRunner } from "./local-agent-session-runner.js";
+import {
+  LocalAgentSessionRunner,
+  type ScheduledLocalAgentRun,
+  type StartLocalAgentSessionInput,
+} from "./local-agent-session-runner.js";
 import type { LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
 import { activateSkill } from "./skill-activation.js";
-import { assertToolCatalogValid, TOOL_NAMES } from "./tool-catalog.js";
+import { assertToolCatalogValid, enabledToolNames, TOOL_NAMES } from "./tool-catalog.js";
 import { WorkflowControlPlane, type CheckpointSummary } from "./workflow-control-plane.js";
 import {
   buildSubagentTaskPrompt,
@@ -84,6 +88,14 @@ import {
   type CodexQuotaAssessment,
 } from "./codex-quota.js";
 import { commitAcceptedTask } from "./accepted-commit.js";
+import { collectRuntimeDiagnostics } from "./runtime-diagnostics.js";
+import {
+  buildAcceptancePrompt,
+  changedFilesSince,
+  parseAcceptanceVerdict,
+  snapshotWorkspaceChanges,
+  type WorkspaceChangeSnapshot,
+} from "./delegated-acceptance.js";
 import {
   createAcceptanceReport,
   createCodexTask,
@@ -107,8 +119,15 @@ import {
 } from "./unified-capabilities.js";
 
 type Transport = StreamableHTTPServerTransport;
-const MCP_SESSION_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
-const MCP_SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
+const DEVSPACE_VERSION = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
+) as { version: string };
+const serverConfigs = new WeakMap<McpServer, ServerConfig>();
+const registerAppTool = ((server: McpServer, name: string, ...rest: unknown[]) => {
+  const config = serverConfigs.get(server);
+  if (config && !enabledToolNames(config).includes(name)) return undefined;
+  return (registerExtAppTool as (...args: unknown[]) => unknown)(server, name, ...rest);
+}) as typeof registerExtAppTool;
 const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 const WRITE_TOOL_ANNOTATIONS = {
@@ -384,6 +403,226 @@ function formatLocalAgentLine(agent: Pick<
   const model = agent.model ? ` ${agent.model}` : "";
   const thinking = agent.thinking ? ` thinking=${agent.thinking}` : "";
   return `${agent.id} ${agent.status} ${agent.profileName} ${agent.provider}${model}${thinking} access=${agent.executionPolicy}`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function executeDelegatedWorkflow(input: {
+  config: ServerConfig;
+  runner: LocalAgentSessionRunner;
+  bootId: string;
+  workspaceId: string;
+  workspaceRoot: string;
+  workSessionId?: string;
+  taskRelativePath: string;
+  taskContent: string;
+  baselineChanges: WorkspaceChangeSnapshot;
+  implementation: ScheduledLocalAgentRun;
+  autoAccept: boolean;
+  maxRepairAttempts: number;
+}): Promise<void> {
+  let implementation = await input.runner.execute({
+    agentId: input.implementation.agentId,
+    runId: input.implementation.runId,
+    prompt: input.implementation.prompt,
+    schedulerKind: "in_process",
+    schedulerHandle: input.bootId,
+  });
+  if (!input.autoAccept) return;
+
+  let acceptanceResponse = implementation.error
+    ? `Implementation failed before acceptance: ${implementation.error}\nACCEPTANCE: FAIL`
+    : "";
+  let verdict = parseAcceptanceVerdict(acceptanceResponse);
+  let repairAttempts = 0;
+
+  while (!implementation.error) {
+    const quota = await checkCodexQuota({
+      taskContent: `${input.taskContent}\nIndependent acceptance pass`,
+      model: "gpt-5.6-terra",
+      thinking: "high",
+    });
+    if (quota.verdict !== "READY") {
+      acceptanceResponse = `${formatCodexQuotaAssessment(quota)}\nAcceptance agent was not started.\nACCEPTANCE: FAIL`;
+      verdict = "FAIL";
+      break;
+    }
+
+    let acceptance: LocalAgentRecord;
+    try {
+      acceptance = await runInlineAgent(input.runner, input.bootId, {
+        workspaceId: input.workspaceId,
+        workspaceRoot: input.workspaceRoot,
+        target: "codex-qa-tester",
+        prompt: buildAcceptancePrompt({
+          taskRelativePath: input.taskRelativePath,
+          implementationResponse: implementation.latestResponse,
+        }),
+        executionPolicy: "read_only",
+        parentAgentId: input.implementation.agentId,
+        purpose: "acceptance",
+      });
+    } catch (error) {
+      acceptanceResponse = `Acceptance agent failed to start: ${errorMessage(error)}\nACCEPTANCE: FAIL`;
+      verdict = "FAIL";
+      break;
+    }
+    acceptanceResponse = acceptance.latestResponse ?? acceptance.error ?? "Acceptance agent returned no result.";
+    verdict = acceptance.error ? "FAIL" : parseAcceptanceVerdict(acceptanceResponse);
+    if (verdict === "PASS" || repairAttempts >= input.maxRepairAttempts) break;
+
+    const repairQuota = await checkCodexQuota({
+      taskContent: `${input.taskContent}\nRepair acceptance findings:\n${acceptanceResponse.slice(-4_000)}`,
+      model: implementation.model,
+      thinking: implementation.thinking,
+    });
+    if (repairQuota.verdict !== "READY") {
+      acceptanceResponse += `\n\nRepair was not started.\n${formatCodexQuotaAssessment(repairQuota)}`;
+      break;
+    }
+
+    repairAttempts += 1;
+    try {
+      implementation = await runInlineAgent(input.runner, input.bootId, {
+        workspaceId: input.workspaceId,
+        workspaceRoot: input.workspaceRoot,
+        target: implementation.id,
+        prompt: [
+          `Repair the failed acceptance for ${input.taskRelativePath}.`,
+          "Stay within the original task scope. Re-run focused verification.",
+          acceptanceResponse,
+        ].join("\n\n"),
+        executionPolicy: "workspace_write",
+        purpose: "repair",
+      });
+    } catch (error) {
+      acceptanceResponse = `Repair agent failed to start: ${errorMessage(error)}\nACCEPTANCE: FAIL`;
+      verdict = "FAIL";
+      break;
+    }
+    if (implementation.error) {
+      acceptanceResponse = `Repair failed: ${implementation.error}\nACCEPTANCE: FAIL`;
+      verdict = "FAIL";
+      break;
+    }
+  }
+
+  const finalChanges = await snapshotWorkspaceChanges(input.workspaceRoot).catch(() => new Map<string, string>());
+  const changedFiles = changedFilesSince(input.baselineChanges, finalChanges);
+  if (verdict === "PASS" && changedFiles.length === 0) {
+    verdict = "FAIL";
+    acceptanceResponse += "\n\nNo workspace changes were attributable to this task.\nACCEPTANCE: FAIL";
+  }
+
+  let reportPath: string | undefined;
+  try {
+    const report = await createAcceptanceReport({
+      workspaceRoot: input.workspaceRoot,
+      source: input.taskRelativePath,
+      verdict,
+      summary: verdict === "PASS"
+        ? `Independent acceptance passed after ${repairAttempts} repair attempt(s).`
+        : `Independent acceptance failed after ${repairAttempts} repair attempt(s).`,
+      acceptedFiles: verdict === "PASS" ? changedFiles : [],
+      checks: ["Independent codex-qa-tester inspection", "Task-scoped Git change attribution"],
+      issues: verdict === "FAIL" ? [acceptanceResponse.slice(-6_000)] : [],
+      evidence: verdict === "PASS" ? [acceptanceResponse.slice(-6_000)] : [],
+      nextSteps: verdict === "FAIL" ? ["Review the acceptance findings before resuming the Task."] : ["Review the commit preview and explicitly approve any commit."],
+    });
+    if (!report.needsSourceSelection) reportPath = report.relativePath;
+  } catch (error) {
+    acceptanceResponse += `\n\nAcceptance report write failed: ${errorMessage(error)}`;
+    verdict = "FAIL";
+  }
+
+  let commitPreview = "Commit preview unavailable.";
+  if (verdict === "PASS" && reportPath) {
+    try {
+      const preview = await commitAcceptedTask({
+        workspaceRoot: input.workspaceRoot,
+        acceptance: reportPath,
+        files: changedFiles,
+        message: `chore: accept ${input.taskRelativePath.split("/").at(-1)?.replace(/\.md$/, "") ?? "task"}`.slice(0, 200),
+        confirm: false,
+      });
+      commitPreview = `Commit preview ready: ${preview.files.join(", ")} | ${preview.message}`;
+    } catch (error) {
+      commitPreview = `Commit preview unavailable: ${errorMessage(error)}`;
+    }
+  }
+
+  finalizeWorkflowSession(input.config, input.workSessionId, verdict, changedFiles, acceptanceResponse);
+  const store = createLocalAgentStore(input.config);
+  try {
+    const current = store.get(input.implementation.agentId);
+    if (current) {
+      store.update(current.id, {
+        latestResponse: [
+          current.latestResponse,
+          "",
+          `Automated acceptance: ${verdict}`,
+          reportPath ? `Acceptance report: ${reportPath}` : undefined,
+          `Attributed files: ${changedFiles.join(", ") || "none"}`,
+          commitPreview,
+        ].filter((line): line is string => line !== undefined).join("\n"),
+      });
+    }
+  } finally {
+    store.close();
+  }
+}
+
+async function runInlineAgent(
+  runner: LocalAgentSessionRunner,
+  bootId: string,
+  input: StartLocalAgentSessionInput,
+): Promise<LocalAgentRecord> {
+  let scheduled: ScheduledLocalAgentRun | undefined;
+  await runner.start(input, {
+    kind: "in_process",
+    schedule(run) { scheduled = run; },
+  });
+  if (!scheduled) throw new Error("Local agent scheduler did not return a run.");
+  return runner.execute({
+    agentId: scheduled.agentId,
+    runId: scheduled.runId,
+    prompt: scheduled.prompt,
+    schedulerKind: "in_process",
+    schedulerHandle: bootId,
+  });
+}
+
+function finalizeWorkflowSession(
+  config: ServerConfig,
+  workSessionId: string | undefined,
+  verdict: "PASS" | "FAIL",
+  changedFiles: string[],
+  acceptanceResponse: string,
+): void {
+  if (!workSessionId) return;
+  try {
+    withWorkflowControlPlane(config, (control) => {
+      const context = control.getSessionContext(workSessionId);
+      if (verdict === "PASS") {
+        control.closeWorkSession(workSessionId, { completed: changedFiles, nextStep: "Review commit preview." });
+        const current = control.getTaskContext(context.task.id).task;
+        control.updateTaskStatus(current.id, current.revision, "completed");
+      } else {
+        control.handoffSession(workSessionId, {
+          blockers: [acceptanceResponse.slice(-2_000)],
+          nextStep: "Review acceptance findings and resume the Task.",
+        });
+      }
+    });
+  } catch (error) {
+    logEvent(config.logging, "warn", "workflow_session_finalize_failed", {
+      workSessionId,
+      verdict,
+      error: errorMessage(error),
+    });
+  }
 }
 
 function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
@@ -916,18 +1155,35 @@ function controlResponse(data: unknown) {
   return { content: [textBlock(result)], structuredContent: { result, data } };
 }
 
+function initializeLocalAgentRuntime(config: ServerConfig): { bootId: string; runner: LocalAgentSessionRunner } {
+  const bootId = randomUUID();
+  const runner = new LocalAgentSessionRunner(config);
+  runner.recoverInterruptedInProcess(bootId);
+  runner.recoverStaleStarting();
+  const retentionStore = createLocalAgentStore(config);
+  try {
+    retentionStore.pruneCompleted({
+      olderThan: new Date(Date.now() - config.localAgentRetentionDays * 24 * 60 * 60 * 1_000),
+      maxRecords: config.localAgentMaxRecords,
+    });
+  } finally {
+    retentionStore.close();
+  }
+  return { bootId, runner };
+}
+
 export function createMcpServer(
   config: ServerConfig,
   workspaces: WorkspaceRegistry,
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
   processSessions: ProcessSessionManager,
   localAgentProviders: LocalAgentProviderAvailability[],
+  localAgentRuntime?: { bootId: string; runner: LocalAgentSessionRunner },
 ): McpServer {
   assertToolCatalogValid();
-  const localAgentBootId = randomUUID();
-  const localAgentRunner = new LocalAgentSessionRunner(config);
-  localAgentRunner.recoverInterruptedInProcess(localAgentBootId);
-  localAgentRunner.recoverStaleStarting();
+  const runtime = localAgentRuntime ?? initializeLocalAgentRuntime(config);
+  const localAgentBootId = runtime.bootId;
+  const localAgentRunner = runtime.runner;
   const server = new McpServer(
     {
       name: "devspace",
@@ -940,6 +1196,7 @@ export function createMcpServer(
       instructions: serverInstructions(config),
     },
   );
+  serverConfigs.set(server, config);
 
   registerWorkflowControlPlaneTools(server, config, workspaces);
 
@@ -2142,6 +2399,8 @@ export function createMcpServer(
         thinking: z.string().optional().describe("Optional thinking override, for example low, medium, high, xhigh, max, or ultra when supported by the selected model. Defaults to the task routing or profile."),
         executionPolicy: z.enum(["read_only", "workspace_write", "full_access"]).optional().describe("Optional execution-policy override. Defaults to the profile or the existing session. Unsupported provider-policy combinations fail closed."),
         allowQuotaRisk: z.boolean().default(false).describe("Explicit user-approved override for CAUTION, BLOCKED, or unavailable Codex quota preflight results."),
+        autoAccept: z.boolean().default(true).describe("Automatically run an independent read-only acceptance pass after implementation."),
+        maxRepairAttempts: z.number().int().min(0).max(1).default(1).describe("Maximum bounded repair attempts after failed acceptance."),
       },
       outputSchema: resultOutputSchema({
         agentId: z.string(),
@@ -2158,7 +2417,7 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async ({ workspaceId, workSessionId, agent, task, prompt, model, thinking, executionPolicy, allowQuotaRisk }) => {
+    async ({ workspaceId, workSessionId, agent, task, prompt, model, thinking, executionPolicy, allowQuotaRisk, autoAccept, maxRepairAttempts }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const resolvedTask = await resolveSubagentTask({
@@ -2226,6 +2485,9 @@ export function createMcpServer(
       }
 
       if (effectivePolicy !== "read_only") authorizeWorkspaceWrite(config, workspaceId, workSessionId);
+      const baselineChanges = autoAccept
+        ? await snapshotWorkspaceChanges(workspace.root)
+        : new Map<string, string>();
 
       const record = await localAgentRunner.start({
         workspaceId,
@@ -2235,16 +2497,30 @@ export function createMcpServer(
         model: effectiveModel,
         thinking: effectiveThinking,
         executionPolicy: effectivePolicy,
+        purpose: "implementation",
       }, {
         kind: "in_process",
         schedule(run) {
           queueMicrotask(() => {
-            void localAgentRunner.execute({
-              agentId: run.agentId,
-              runId: run.runId,
-              prompt: run.prompt,
-              schedulerKind: "in_process",
-              schedulerHandle: localAgentBootId,
+            void executeDelegatedWorkflow({
+              config,
+              runner: localAgentRunner,
+              bootId: localAgentBootId,
+              workspaceId,
+              workspaceRoot: workspace.root,
+              workSessionId,
+              taskRelativePath: resolvedTask.relativePath,
+              taskContent: resolvedTask.content,
+              baselineChanges,
+              implementation: run,
+              autoAccept,
+              maxRepairAttempts,
+            }).catch((error) => {
+              logEvent(config.logging, "error", "delegated_workflow_failed", {
+                agentId: run.agentId,
+                workspaceId,
+                error: errorMessage(error),
+              });
             });
           });
         },
@@ -2307,6 +2583,12 @@ export function createMcpServer(
         }),
         finalResponse: z.string().optional(),
         error: z.string().optional(),
+        children: z.array(z.object({
+          id: z.string(),
+          status: z.string(),
+          purpose: z.string().optional(),
+          updatedAt: z.string(),
+        })),
       }),
       ...toolWidgetDescriptorMeta(config, "read"),
       annotations: { readOnlyHint: true },
@@ -2338,8 +2620,17 @@ export function createMcpServer(
           providerSessionId: record.providerSessionId,
           updatedAt: record.updatedAt,
         };
+        const children = store.listChildren(record.id).map((child) => ({
+          id: child.id,
+          status: child.status,
+          purpose: child.purpose,
+          updatedAt: child.updatedAt,
+        }));
         const result = [
           formatLocalAgentLine(record),
+          children.length > 0
+            ? `Workflow children: ${children.map((child) => `${child.purpose ?? "agent"}=${child.id}(${child.status})`).join(", ")}`
+            : undefined,
           record.latestResponse ? "" : undefined,
           record.latestResponse,
           record.error ? "" : undefined,
@@ -2361,6 +2652,7 @@ export function createMcpServer(
           structuredContent: {
             result,
             agent: visibleAgent,
+            children,
             finalResponse: record.latestResponse,
             error: record.error,
           },
@@ -3067,9 +3359,10 @@ export function createServer(config = loadConfig()): RunningServer {
   const localAgentProviders = config.subagents
     ? getLocalAgentProviderAvailabilitySnapshot()
     : [];
+  const localAgentRuntime = initializeLocalAgentRuntime(config);
 
   const logSessionCloseResults = (
-    reason: "idle_timeout" | "server_shutdown",
+    reason: "idle_timeout" | "session_limit" | "server_shutdown",
     results: McpSessionCloseResult[],
   ) => {
     for (const result of results) {
@@ -3090,10 +3383,11 @@ export function createServer(config = loadConfig()): RunningServer {
   };
 
   const sessionCleanupTimer = setInterval(() => {
-    void transports
-      .closeIdle(MCP_SESSION_IDLE_TIMEOUT_MS)
-      .then((results) => logSessionCloseResults("idle_timeout", results));
-  }, MCP_SESSION_CLEANUP_INTERVAL_MS);
+    void (async () => {
+      logSessionCloseResults("idle_timeout", await transports.closeIdle(config.mcpSessionIdleTimeoutMs));
+      logSessionCloseResults("session_limit", await transports.closeExcess(config.mcpSessionMax));
+    })();
+  }, config.mcpSessionCleanupIntervalMs);
   sessionCleanupTimer.unref();
 
   if (config.logging.trustProxy) {
@@ -3169,7 +3463,19 @@ export function createServer(config = loadConfig()): RunningServer {
   );
 
   app.get("/healthz", (_req, res) => {
-    res.json({ ok: true, name: "devspace" });
+    res.json({
+      ok: true,
+      name: "devspace-lab",
+      version: DEVSPACE_VERSION.version,
+      mcpSessions: {
+        active: transports.size,
+        maximum: config.mcpSessionMax,
+        idleTimeoutMs: config.mcpSessionIdleTimeoutMs,
+        cleanupIntervalMs: config.mcpSessionCleanupIntervalMs,
+      },
+      subagentProviders: localAgentProviders.map(({ name, available }) => ({ name, available })),
+      diagnostics: collectRuntimeDiagnostics(config.stateDir),
+    });
   });
 
   app.all("/mcp", async (req, res) => {
@@ -3237,7 +3543,14 @@ export function createServer(config = loadConfig()): RunningServer {
           }
         };
 
-        const server = createMcpServer(config, workspaces, reviewCheckpoints, processSessions, localAgentProviders);
+        const server = createMcpServer(
+          config,
+          workspaces,
+          reviewCheckpoints,
+          processSessions,
+          localAgentProviders,
+          localAgentRuntime,
+        );
         await server.connect(transport);
       } else {
         sendJsonRpcError(res, 400, -32000, "No valid MCP session");

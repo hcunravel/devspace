@@ -50,15 +50,15 @@ export function directWorkspaceToolsEnabled(config: Pick<ServerConfig, "toolMode
 }
 
 export function unifiedWorkspaceCapabilities(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode">,
 ): UnifiedWorkspaceCapabilities {
   return {
     primaryEntryPoint: "devspace-lab",
     directTools: enabledToolNames(config, "direct"),
-    workflowTools: [...WORKFLOW_TOOL_NAMES],
+    workflowTools: enabledToolNames(config, "workflow"),
     executionModes: EXECUTION_MODES.map((mode) => ({ ...mode })),
     delegation: {
-      tools: [...DELEGATION_TOOL_NAMES],
+      tools: enabledToolNames(config, "delegation"),
       providersEnabled: config.subagents,
       explicitOnly: false,
       automatic: true,
@@ -73,7 +73,7 @@ export function unifiedWorkspaceCapabilities(
 }
 
 export function unifiedWorkspaceInstruction(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode">,
 ): string {
   const capabilities = unifiedWorkspaceCapabilities(config);
   return [

@@ -16,6 +16,8 @@ assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "changes" }).widgets, "c
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "full" }).widgets, "full");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "off" }).widgets, "off");
 assert.equal(loadConfig(baseEnv).toolMode, "minimal");
+assert.equal(loadConfig(baseEnv).workflowToolMode, "compact");
+assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WORKFLOW_TOOLS: "advanced" }).workflowToolMode, "advanced");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "minimal" }).toolMode, "minimal");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "full" }).toolMode, "full");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "codex" }).toolMode, "codex");
@@ -24,6 +26,23 @@ assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MINIMAL_TOOLS: "1" }).toolMode, "
 assert.equal(loadConfig(baseEnv).skillsEnabled, true);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "0" }).skillsEnabled, false);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "1" }).skillsEnabled, true);
+assert.equal(loadConfig(baseEnv).mcpSessionIdleTimeoutMs, 10 * 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionCleanupIntervalMs, 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionMax, 128);
+assert.equal(loadConfig(baseEnv).localAgentRetentionDays, 30);
+assert.equal(loadConfig(baseEnv).localAgentMaxRecords, 500);
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS: "1234" }).mcpSessionIdleTimeoutMs,
+  1234,
+);
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS: "5678" }).mcpSessionCleanupIntervalMs,
+  5678,
+);
+assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_MAX: "9" }).mcpSessionMax, 9);
+assert.equal(loadConfig({ ...baseEnv, DEVSPACE_AGENT_RETENTION_DAYS: "7" }).localAgentRetentionDays, 7);
+assert.equal(loadConfig({ ...baseEnv, DEVSPACE_AGENT_MAX_RECORDS: "50" }).localAgentMaxRecords, 50);
+assert.equal(loadConfig(baseEnv).stateDir, join(emptyConfigDir, "state"));
 
 assert.throws(
   () => loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "invalid" }),
@@ -40,6 +59,10 @@ assert.throws(
 assert.throws(
   () => loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "invalid" }),
   /Invalid DEVSPACE_TOOL_MODE: invalid/,
+);
+assert.throws(
+  () => loadConfig({ ...baseEnv, DEVSPACE_WORKFLOW_TOOLS: "noisy" }),
+  /Invalid DEVSPACE_WORKFLOW_TOOLS: noisy/,
 );
 
 assert.deepEqual(loadConfig(baseEnv).logging, {

@@ -54,12 +54,20 @@ try {
     profileName: "explorer",
     provider: "claude",
     executionPolicy: "read_only",
+    parentAgentId: created.id,
+    purpose: "acceptance",
   });
 
+  assert.equal(createdFromOtherStore.parentAgentId, created.id);
+  assert.equal(createdFromOtherStore.purpose, "acceptance");
+  assert.deepEqual(store.listChildren(created.id).map((agent) => agent.id), [createdFromOtherStore.id]);
   assert.deepEqual(
     store.list({ workspaceId: "ws_1" }).map((agent) => agent.id).sort(),
     [created.id, createdFromOtherStore.id].sort(),
   );
+  const pruned = store.pruneCompleted({ olderThan: new Date(Date.now() + 1_000), maxRecords: 1 });
+  assert.equal(pruned, 1);
+  assert.equal(store.list({ workspaceId: "ws_1" }).length, 1);
 } finally {
   for (const store of stores) {
     store.close();

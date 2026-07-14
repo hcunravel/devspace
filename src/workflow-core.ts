@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import { isPathInsideRoot } from "./roots.js";
@@ -336,7 +337,11 @@ function slugify(input: string): string {
 }
 
 function dateStamp(): string {
-  return new Date().toISOString().slice(0, 10);
+  const timestamp = new Date().toISOString()
+    .replace(/[-:]/g, "")
+    .replace("T", "-")
+    .replace(/\.\d{3}Z$/, (value) => value.replace(".", "-").replace("Z", ""));
+  return `${timestamp}-${randomBytes(2).toString("hex")}`;
 }
 
 async function selectCodexTaskSource(

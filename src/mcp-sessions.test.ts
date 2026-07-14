@@ -60,6 +60,23 @@ assert.equal(first.closeCalls, 0);
 assert.equal(second.closeCalls, 1);
 assert.equal(registry.size, 0);
 
+now = 20_000;
+const oldest = createTransport();
+const middle = createTransport();
+const newest = createTransport();
+registry.register("oldest", oldest);
+now = 20_100;
+registry.register("middle", middle);
+now = 20_200;
+registry.register("newest", newest);
+
+const excessResults = await registry.closeExcess(2);
+assert.deepEqual(excessResults, [{ sessionId: "oldest" }]);
+assert.equal(oldest.closeCalls, 1);
+assert.equal(middle.closeCalls, 0);
+assert.equal(newest.closeCalls, 0);
+assert.equal(registry.size, 2);
+
 let finishDelayedClose: (() => void) | undefined;
 let delayedCloseResolved = false;
 const delayedTransport: FakeTransport = {

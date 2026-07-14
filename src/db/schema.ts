@@ -84,6 +84,8 @@ export const localAgentSessions = sqliteTable(
     model: text("model"),
     thinking: text("thinking"),
     executionPolicy: text("execution_policy").notNull().default("read_only"),
+    parentAgentId: text("parent_agent_id"),
+    purpose: text("purpose"),
     runId: text("run_id"),
     schedulerKind: text("scheduler_kind"),
     schedulerHandle: text("scheduler_handle"),

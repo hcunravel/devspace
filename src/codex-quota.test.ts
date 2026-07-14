@@ -56,8 +56,26 @@ const blocked = assessCodexQuota({
 assert.equal(blocked.verdict, "BLOCKED");
 assert.match(formatCodexQuotaAssessment(blocked), /Five-hour remaining: 9%/);
 
+const weeklyOnly = assessCodexQuota({
+  snapshot: { primary: { usedPercent: 45, windowDurationMins: 10_080 } },
+  taskContent: "Small task.",
+});
+assert.equal(weeklyOnly.verdict, "READY");
+assert.equal(weeklyOnly.secondaryRemainingPercent, 55);
+assert.equal(weeklyOnly.primaryRemainingPercent, undefined);
+
+const reversedWindows = assessCodexQuota({
+  snapshot: {
+    primary: { usedPercent: 45, windowDurationMins: 10_080 },
+    secondary: { usedPercent: 25, windowDurationMins: 300 },
+  },
+  taskContent: "Small task.",
+});
+assert.equal(reversedWindows.primaryRemainingPercent, 75);
+assert.equal(reversedWindows.secondaryRemainingPercent, 55);
+
 const unavailable = assessCodexQuota({
-  snapshot: { primary: { usedPercent: 10 } },
+  snapshot: {},
   taskContent: "Small task.",
 });
 assert.equal(unavailable.verdict, "UNAVAILABLE");

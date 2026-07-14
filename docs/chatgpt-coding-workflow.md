@@ -29,9 +29,9 @@ must be bound to an authorized Task holding the Workspace Writer lease.
 Delegation remains inspectable through the selected Profile, Provider, policy,
 and Local agent session.
 
-Before a Codex worker starts, DevSpace Lab reads the live five-hour and weekly
-Codex quota through the local Codex app-server. `check_codex_quota` combines
-those windows with the selected task, model, and thinking level and returns:
+Before a Codex worker starts, DevSpace Lab reads the available live Codex quota
+through the local Codex app-server. `check_codex_quota` combines the five-hour
+and/or weekly window with the selected task, model, and thinking level and returns:
 
 - `READY`: enough conservative headroom
 - `CAUTION`: enough hard reserve, but less than a 10% safety margin
@@ -43,9 +43,14 @@ on `READY` unless the user explicitly approves `allowQuotaRisk=true`. The task
 reserve is intentionally conservative and is not presented as an exact token
 or quota-cost prediction.
 
-The older Play a God connector remains available as a compatibility fallback
-during V1 acceptance. It is not removed or required for new DevSpace Lab
-workflows.
+By default, implementation continues into an independent read-only
+`codex-qa-tester` pass. Failed acceptance may trigger one bounded repair and
+one re-check. DevSpace then writes a PASS/FAIL report, closes or hands off the
+Task Writer, and prepares a no-write commit preview. It never commits without
+explicit user approval.
+
+The older Play a God connector is retired after DevSpace Lab passes local and
+public health checks. It is not required for the unified workflow.
 
 ## Task Contract
 
@@ -219,14 +224,17 @@ DevSpace exposes these tool names:
 - `edit`
 - `bash`
 
-Unified workflow and delegation additionally expose:
+The default compact workflow surface additionally exposes:
 
 - `prepare_work`
-- advanced internal workflow controls such as Product Line, Task, Work Session, checkpoint, and handoff tools
-- `get_plan`, `update_plan`, `get_goal`, `create_goal`, `update_goal`
+- `get_plan`, `get_goal`
 - `write_workflow_report`, `create_codex_task`, `create_acceptance_report`
-- `check_codex_quota`, `run_subagent_task`, `show_subagent`, `list_subagents`
+- `check_codex_quota`, `run_subagent_task`, `show_subagent`
 - `commit_accepted_task`
+
+Set `DEVSPACE_WORKFLOW_TOOLS=advanced` only for lifecycle troubleshooting. It
+restores Product Line, Goal, Milestone, Task, Work Session, checkpoint,
+handoff, and catalog inspection tools.
 
 By default, DevSpace also runs in `DEVSPACE_TOOL_MODE=minimal`, so dedicated
 `grep`, `glob`, and `ls` tools are hidden. Use `bash` with command-line tools
@@ -287,3 +295,15 @@ Call `commit_accepted_task` first with `confirm=false`. The preview verifies:
 After showing that preview, call again with `confirm=true` only when the user
 explicitly approves. The tool stages and commits only those accepted files and
 never pushes.
+
+## Runtime retention and diagnostics
+
+MCP transports are reclaimed after 10 idle minutes and capped at 128 active
+sessions by default. Local terminal agent records are retained for 30 days and
+bounded to the newest 500 terminal records. Active runs are never pruned.
+
+`/healthz` reports the build version, MCP session pressure, provider
+availability, process memory, active Tasks/Writers, and local-agent counts.
+Workflow report filenames include time, milliseconds, and a collision suffix,
+so multiple reports for the same topic on one day remain distinct. Task and
+acceptance documents keep their source path as lineage.
