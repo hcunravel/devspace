@@ -11,6 +11,7 @@ import * as prompts from "@clack/prompts";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { satisfies } from "semver";
 import { loadConfig } from "./config.js";
+import { checkEndpoint, formatEndpointHealth } from "./health.js";
 import {
   formatLocalAgentProviderAvailabilitySummary,
   getLocalAgentProviderAvailabilitySnapshot,
@@ -30,6 +31,7 @@ import {
   type DevspaceUserConfig,
 } from "./user-config.js";
 import { expandHomePath } from "./roots.js";
+import { shutdownHttpServer } from "./server-shutdown.js";
 
 type Command = "serve" | "init" | "doctor" | "config" | "agents" | "help" | "version";
 const require = createRequire(import.meta.url);
@@ -220,14 +222,21 @@ async function serve(): Promise<void> {
     }
   });
 
-  const shutdown = () => {
-    httpServer.close(() => {
-      close();
-      process.exit(0);
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await shutdownHttpServer(httpServer, close);
+    process.exit(0);
+  };
+  const handleShutdown = () => {
+    void shutdown().catch((error) => {
+      console.error("devspace shutdown failed", error);
+      process.exit(1);
     });
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", handleShutdown);
+  process.once("SIGTERM", handleShutdown);
 }
 
 async function runDoctor(): Promise<void> {
@@ -244,12 +253,28 @@ async function runDoctor(): Promise<void> {
 
   try {
     const config = loadConfig();
-    console.log(`Local MCP URL: http://${config.host}:${config.port}/mcp`);
-    console.log(`Public MCP URL: ${publicMcpUrl(config.publicBaseUrl)}`);
+    const localMcpUrl = `http://${config.host}:${config.port}/mcp`;
+    const publicMcp = publicEndpointUrl(config.publicBaseUrl, "mcp");
+    const localHealthUrl = `http://${config.host}:${config.port}/healthz`;
+    const publicHealthUrl = publicEndpointUrl(config.publicBaseUrl, "healthz");
+    console.log(`Local MCP URL: ${localMcpUrl}`);
+    console.log(`Public MCP URL: ${publicMcp}`);
     console.log(`Allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
     if (config.subagents) {
       console.log(`Subagent providers: ${formatLocalAgentProviderAvailabilitySummary(getLocalAgentProviderAvailabilitySnapshot())}`);
+    }
+
+    const [localHealth, publicHealth] = await Promise.all([
+      checkEndpoint(localHealthUrl),
+      checkEndpoint(publicHealthUrl),
+    ]);
+    console.log(`Local server: ${formatEndpointHealth(localHealth)}`);
+    console.log(`Public tunnel: ${formatEndpointHealth(publicHealth)}`);
+    if (!localHealth.ok) {
+      console.log("Action: start DevSpace with `devspace serve`.");
+    } else if (!publicHealth.ok) {
+      console.log("Action: start or repair the HTTPS tunnel, then update publicBaseUrl and reconnect the MCP client.");
     }
   } catch (error) {
     console.log(`Config status: ${error instanceof Error ? error.message : String(error)}`);
@@ -285,11 +310,15 @@ function runConfigCommand(args: string[]): void {
 }
 
 function publicMcpUrl(publicBaseUrl: string): string {
+  return publicEndpointUrl(publicBaseUrl, "mcp");
+}
+
+function publicEndpointUrl(publicBaseUrl: string, endpoint: string): string {
   const base = new URL(publicBaseUrl);
   if (!base.pathname.endsWith("/")) {
     base.pathname = `${base.pathname}/`;
   }
-  return new URL("mcp", base).toString();
+  return new URL(endpoint, base).toString();
 }
 
 function printHelp(): void {
