@@ -34,6 +34,7 @@ import {
   registerArtifactTools,
 } from "./artifact-tools.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+import { decideImplementationRoute } from "./execution-routing.js";
 import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
@@ -101,6 +102,7 @@ import {
   WorkflowControlPlane,
   type CheckpointSummary,
   type PrepareWorkResult,
+  type ImplementationRoute,
   type WorkIntent,
   type WorkspaceWritePurpose,
 } from "./workflow-control-plane.js";
@@ -345,6 +347,7 @@ type WorkflowRecommendedAction =
   | "confirm_workflow_direction"
   | "continue_discussion"
   | "continue_design"
+  | "implement_with_devspace"
   | "run_subagent_task";
 
 function recommendedActionForPreparation(
@@ -354,7 +357,12 @@ function recommendedActionForPreparation(
   if (preparation.outcome === "ambiguous" || preparation.outcome === "confirmation_required") {
     return "confirm_workflow_direction";
   }
-  if (intent === "implement") return "run_subagent_task";
+  if (intent === "implement") {
+    const route = preparation.context?.session?.implementationRoute;
+    return route === "direct" || route === "adaptive"
+      ? "implement_with_devspace"
+      : "run_subagent_task";
+  }
   return intent === "design" ? "continue_design" : "continue_discussion";
 }
 
@@ -368,6 +376,9 @@ function preparedWorkspaceInstruction(
   }
   if (recommendedAction === "run_subagent_task") {
     return "Workflow preparation is complete. Default next action: call run_subagent_task with the returned workSessionId and the matching Codex task. Do not implement directly unless the user explicitly requested a small direct edit, no Codex task exists, or quota preflight blocks delegation.";
+  }
+  if (recommendedAction === "implement_with_devspace") {
+    return "The user assigned this task to DevSpace. Inspect the minimum relevant evidence and judge whether the direct edit/write/bash tools can complete and verify the bounded task. If yes, implement directly. If an unsupported capability, material context limit, or unsafe boundary makes completion unreliable, use run_subagent_task as the authorized Codex fallback. Do not delegate merely because Codex is available.";
   }
   if (recommendedAction === "continue_design") {
     return "Workflow preparation is complete without a Writer. Continue the requested design using only the relevant project evidence.";
@@ -405,7 +416,26 @@ function serverInstructions(config: ServerConfig): string {
       ? " After creating, editing, or overwriting files, call show_changes once after the related file changes are complete so the user can see the aggregate diff."
       : "";
 
-  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}.${artifactInstruction}${showChanges}`;
+  const commitPolicy = config.autoCommitAccepted
+    ? "A standing commit authorization is active: after a PASS acceptance report, commit exactly its accepted files without asking again. Never push."
+    : "After PASS acceptance, preview the narrow commit and obtain explicit user confirmation before committing. Never push.";
+
+  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
+}
+
+function implementationRoutingDecision(
+  config: ServerConfig,
+  request: string,
+  intent: WorkIntent,
+  requestedRoute?: ImplementationRoute,
+) {
+  return decideImplementationRoute({
+    request,
+    intent,
+    requestedRoute,
+    directToolsEnabled: directWorkspaceToolsEnabled(config),
+    readOnlyLab: config.readOnlyLab,
+  });
 }
 function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   return {
@@ -708,23 +738,39 @@ async function executeDelegatedWorkflow(input: {
     verdict = "FAIL";
   }
 
-  let commitPreview = "Commit preview unavailable.";
+  let commitResult = "Commit preview unavailable.";
+  let committedFiles: string[] | undefined;
   if (verdict === "PASS" && reportPath) {
     try {
-      const preview = await commitAcceptedTask({
+      if (input.config.autoCommitAccepted) {
+        authorizeWorkspaceWrite(input.config, input.workspaceId, input.workSessionId, "commit");
+      }
+      const commit = await commitAcceptedTask({
         workspaceRoot: input.workspaceRoot,
         acceptance: reportPath,
         files: changedFiles,
         message: `chore: accept ${input.taskRelativePath.split("/").at(-1)?.replace(/\.md$/, "") ?? "task"}`.slice(0, 200),
-        confirm: false,
+        confirm: input.config.autoCommitAccepted,
       });
-      commitPreview = `Commit preview ready: ${preview.files.join(", ")} | ${preview.message}`;
+      if (commit.committed) {
+        committedFiles = commit.files;
+        commitResult = `Accepted task committed: ${commit.commit} | ${commit.files.join(", ")}`;
+      } else {
+        commitResult = `Commit preview ready: ${commit.files.join(", ")} | ${commit.message}`;
+      }
     } catch (error) {
-      commitPreview = `Commit preview unavailable: ${errorMessage(error)}`;
+      commitResult = `${input.config.autoCommitAccepted ? "Automatic commit failed" : "Commit preview unavailable"}: ${errorMessage(error)}`;
     }
   }
 
   recordWorkflowAcceptance(input.config, input.workSessionId, verdict, changedFiles, acceptanceResponse);
+  if (committedFiles && input.workSessionId) {
+    try {
+      withWorkflowControlPlane(input.config, (control) => control.completeTaskAfterCommit(input.workSessionId!, committedFiles!));
+    } catch (error) {
+      commitResult += ` | Workflow close failed: ${errorMessage(error)}`;
+    }
+  }
   const store = createLocalAgentStore(input.config);
   try {
     const current = store.get(input.implementation.agentId);
@@ -736,7 +782,7 @@ async function executeDelegatedWorkflow(input: {
           `Automated acceptance: ${verdict}`,
           reportPath ? `Acceptance report: ${reportPath}` : undefined,
           `Attributed files: ${changedFiles.join(", ") || "none"}`,
-          commitPreview,
+          commitResult,
         ].filter((line): line is string => line !== undefined).join("\n"),
       });
     }
@@ -1225,12 +1271,18 @@ function registerWorkflowControlPlaneTools(
       result: z.string().optional().describe("Concise user-visible result when it is clearer than the raw request."),
       boundaries: z.array(z.string()).default([]).describe("Only the one or two constraints that prevent real problems."),
       verification: z.array(z.string()).default([]).describe("Observable final checks that establish engineering completion."),
-      implementationRoute: z.enum(["delegated", "direct"]).default("delegated").describe("Implementation defaults to delegated. Use direct only when the user explicitly requests a small direct edit."),
+      implementationRoute: z.enum(["delegated", "direct", "adaptive"]).optional().describe("Optional explicit route override. Omit it for natural-language routing; adaptive allows DevSpace-first work with Codex fallback."),
     },
     outputSchema, ...writeMeta,
   }, async ({ workspaceId, ...input }) => {
     const workspace = workspaces.getWorkspace(workspaceId);
-    return controlResponse(withWorkflowControlPlane(config, (control) => control.prepareWork({ workspaceId, workspaceRoot: workspace.root, ...input })));
+    const routing = implementationRoutingDecision(config, input.request, input.intent, input.implementationRoute);
+    return controlResponse(withWorkflowControlPlane(config, (control) => control.prepareWork({
+      workspaceId,
+      workspaceRoot: workspace.root,
+      ...input,
+      implementationRoute: routing.route,
+    })));
   });
 
   registerAppTool(server, TOOL_NAMES.workflow.listProductLines, {
@@ -1426,7 +1478,7 @@ export function createMcpServer(
     {
       title: "Open workspace",
       description:
-        "Open and route a local project request as one zero-ceremony operation. Always pass the current user's natural-language request and intent. This tool automatically runs workflow preparation before returning, so do not separately infer scope from an old Goal. For implementation, follow the returned recommendedAction; the default is run_subagent_task with the returned workSessionId. Reuse the returned workspaceId for later calls in the same folder.",
+        "Open and route a local project request as one zero-ceremony operation. Always pass the current user's natural-language request and intent. This tool automatically runs workflow preparation before returning, including DevSpace-first requests with Codex fallback. Follow the returned recommendedAction and reuse the returned workspaceId.",
       inputSchema: {
         path: z
           .string()
@@ -1443,7 +1495,7 @@ export function createMcpServer(
         result: z.string().optional().describe("Optional concise user-visible result when clearer than the raw request."),
         boundaries: z.array(z.string()).default([]).describe("Only constraints that prevent real scope or safety problems."),
         verification: z.array(z.string()).default([]).describe("Observable checks that establish completion."),
-        implementationRoute: z.enum(["delegated", "direct"]).default("delegated").describe("Implementation defaults to delegated. Use direct only when the user explicitly requests a small direct edit."),
+        implementationRoute: z.enum(["delegated", "direct", "adaptive"]).optional().describe("Optional explicit route override. Omit it so natural-language requests can select adaptive DevSpace-first routing."),
         mode: z
           .enum(["checkout", "worktree"])
           .optional()
@@ -1478,7 +1530,12 @@ export function createMcpServer(
         capabilities: workspaceCapabilitiesOutputSchema,
         skillDiagnostics: z.array(z.unknown()),
         preparation: z.unknown(),
-        recommendedAction: z.enum(["confirm_workflow_direction", "continue_discussion", "continue_design", "run_subagent_task"]),
+        routingDecision: z.object({
+          route: z.enum(["delegated", "direct", "adaptive"]),
+          devspaceFirstRequested: z.boolean(),
+          reason: z.string(),
+        }),
+        recommendedAction: z.enum(["confirm_workflow_direction", "continue_discussion", "continue_design", "implement_with_devspace", "run_subagent_task"]),
         workSessionId: z.string().optional(),
         instruction: z.string(),
       },
@@ -1489,6 +1546,7 @@ export function createMcpServer(
       const startedAt = performance.now();
       const { workspace, agentsFiles, availableAgentsFiles } = await workspaces.openWorkspace({ path, mode, baseRef });
       withWorkflowControlPlane(config, (control) => control.migrateLegacyWorkspace(workspace.id, workspace.root));
+      const routingDecision = implementationRoutingDecision(config, request, intent, implementationRoute);
       const preparation = withWorkflowControlPlane(config, (control) => control.prepareWork({
         workspaceId: workspace.id,
         workspaceRoot: workspace.root,
@@ -1497,7 +1555,7 @@ export function createMcpServer(
         result,
         boundaries,
         verification,
-        implementationRoute,
+        implementationRoute: routingDecision.route,
       }));
       const recommendedAction = recommendedActionForPreparation(preparation, intent);
       const workSessionId = preparation.context?.session?.id;
@@ -1567,6 +1625,7 @@ export function createMcpServer(
               ? "Delegation is available under the current Task authority and safety gates."
               : undefined,
             `Workflow preparation: ${preparation.outcome}. ${preparation.message}`,
+            `Implementation routing: ${routingDecision.route}. ${routingDecision.reason}`,
             `Recommended action: ${recommendedAction}${workSessionId ? ` (workSessionId: ${workSessionId})` : ""}.`,
             instruction,
           ].filter(Boolean).join("\n"),
@@ -1612,6 +1671,7 @@ export function createMcpServer(
           capabilities,
           skillDiagnostics: workspace.skillDiagnostics,
           preparation,
+          routingDecision,
           recommendedAction,
           workSessionId,
           instruction,
@@ -2265,7 +2325,7 @@ export function createMcpServer(
     {
       title: "Create acceptance report",
       description:
-        "Write an acceptance report for a completed Codex task under reports/devspace-workflow/acceptance/. Use after inspecting the source codex-task, git status, changed files, verification output, and relevant artifacts. Record exact acceptedFiles so a later safe commit can remain scoped.",
+        "Write an acceptance report for completed direct DevSpace or delegated Codex implementation under reports/devspace-workflow/acceptance/. Inspect the source task when present, Git status, changed files, verification output, and relevant artifacts. Record exact acceptedFiles so a later safe commit remains scoped.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
         source: z.string().optional().describe("Optional source codex-task path or filename under reports/devspace-workflow/codex-task. If omitted, exactly one codex-task must exist."),
@@ -2359,14 +2419,14 @@ export function createMcpServer(
     {
       title: "Commit accepted task",
       description:
-        "Preview or create a narrow Git commit for files covered by a PASS acceptance report. Always call with confirm=false first, show the preview to the user, then call with confirm=true only after explicit user confirmation. Never pushes.",
+        "Preview or create a narrow Git commit for files covered by a PASS acceptance report. When the server has standing autoCommitAccepted authorization, omitting confirm commits immediately after all safety checks; explicit false always previews. Never pushes.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
         workSessionId: z.string().optional().describe("Required for a confirmed commit when a workflow Writer owns this Workspace."),
         acceptance: z.string().default("latest").describe("Acceptance report path/filename under reports/devspace-workflow/acceptance, or latest."),
         files: z.array(z.string()).optional().describe("Exact accepted files. Usually omitted when the report has an Accepted Files section; required for legacy reports."),
         message: z.string().min(1).max(200).describe("Single-line Git commit message."),
-        confirm: z.boolean().default(false).describe("False returns a no-write preview. True commits after explicit user approval."),
+        confirm: z.boolean().optional().describe("False forces a no-write preview. True commits. Omit to follow the server's standing acceptance-gated commit policy."),
       },
       outputSchema: resultOutputSchema({
         acceptancePath: z.string(),
@@ -2382,14 +2442,15 @@ export function createMcpServer(
     },
     async ({ workspaceId, workSessionId, acceptance, files, message, confirm }) => {
       const startedAt = performance.now();
-      if (confirm) authorizeWorkspaceWrite(config, workspaceId, workSessionId, "commit");
+      const effectiveConfirm = confirm ?? config.autoCommitAccepted;
+      if (effectiveConfirm) authorizeWorkspaceWrite(config, workspaceId, workSessionId, "commit");
       const workspace = workspaces.getWorkspace(workspaceId);
       const commit = await commitAcceptedTask({
         workspaceRoot: workspace.root,
         acceptance,
         files,
         message,
-        confirm,
+        confirm: effectiveConfirm,
       });
       if (commit.committed && workSessionId) {
         withWorkflowControlPlane(config, (control) => control.completeTaskAfterCommit(workSessionId, commit.files));
@@ -2399,7 +2460,11 @@ export function createMcpServer(
         `Acceptance: ${commit.acceptanceRelativePath}`,
         `Files: ${commit.files.join(", ")}`,
         `Message: ${commit.message}`,
-        commit.committed ? "Push: not performed" : "Next: ask the user to confirm, then repeat with confirm=true.",
+        commit.committed
+          ? "Push: not performed"
+          : config.autoCommitAccepted
+            ? "Preview was explicitly requested; omit confirm to use standing PASS-gated commit authorization."
+            : "Next: ask the user to confirm, then repeat with confirm=true.",
       ].join("\n");
       logToolCall(config, {
         tool: "commit_accepted_task",

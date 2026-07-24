@@ -2,17 +2,22 @@
 
 Implementation Work Sessions persist an implementation route. The default is
 `delegated`; `direct` is selected only for an explicitly requested small direct
-edit. Direct workspace writes are rejected while a delegated Writer is active,
-including after a Worker startup or quota failure. Retrying delegation or
-explicitly preparing a direct session are the only recovery routes.
+edit. A natural-language request that assigns the complete task to DevSpace
+selects `adaptive`: DevSpace first judges whether its direct workspace tools can
+complete and verify the bounded task, while the same Writer permits Codex as a
+fallback when they cannot. Direct workspace writes remain rejected for a
+strictly delegated Writer, and delegated writes are rejected for a strictly
+direct Writer.
 
 Codex quota preflights are cached for two minutes by Workspace, task content,
 model, and thinking level. A matching Worker start reuses that assessment. A
 different task or routing choice must obtain a fresh assessment.
 
-Independent acceptance records a Checkpoint but keeps the Task active. A PASS
-does not imply that the user approved a commit. `commit_accepted_task` completes
-the Task and closes its Writer only after the Git commit succeeds.
+Independent acceptance records a Checkpoint but keeps the Task active.
+`commit_accepted_task` completes the Task and closes its Writer only after the
+Git commit succeeds. The optional `autoCommitAccepted` policy is standing user
+authorization to commit after PASS; it does not bypass accepted-file,
+protected-path, staged-file, or repository-root checks, and it never pushes.
 
 Tasks predating durable routing provenance are marked `legacy`. A legacy Task
 whose title matches a request but whose Product Line, Goal, Milestone, and Plan

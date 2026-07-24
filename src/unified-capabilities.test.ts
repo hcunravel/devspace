@@ -45,6 +45,7 @@ const config: ServerConfig = {
   devspaceSkillsDir: join(root, "skills"),
   devspaceAgentsDir: join(root, "agents"),
   subagents: false,
+  autoCommitAccepted: false,
   agentDir: join(root, "agent-home"),
   readOnlyLab: true,
   mcpSessionIdleTimeoutMs: 600_000,

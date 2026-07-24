@@ -23,6 +23,7 @@ export interface DevspaceUserConfig {
   artifactMaxFileBytes?: number;
   agentDir?: string;
   subagents?: boolean;
+  autoCommitAccepted?: boolean;
   clientAccess?: {
     mode?: "off" | "enforce";
     deniedClients?: string[];

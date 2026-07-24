@@ -32,6 +32,8 @@ assert.equal(loadConfig(baseEnv).skillsEnabled, true);
 assert.equal(loadConfig(baseEnv).devspaceSkillsDir, join(emptyConfigDir, "skills"));
 assert.equal(loadConfig(baseEnv).devspaceAgentsDir, join(emptyConfigDir, "agents"));
 assert.equal(loadConfig(baseEnv).subagents, false);
+assert.equal(loadConfig(baseEnv).autoCommitAccepted, false);
+assert.equal(loadConfig({ ...baseEnv, DEVSPACE_AUTO_COMMIT_ACCEPTED: "1" }).autoCommitAccepted, true);
 assert.equal(loadConfig(baseEnv).artifactsEnabled, false);
 assert.equal(loadConfig(baseEnv).artifactMaxFileBytes, 100 * 1024 * 1024);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_ARTIFACTS: "1" }).artifactsEnabled, true);
@@ -212,6 +214,7 @@ writeFileSync(
       deniedClients: ["codex"],
     },
     subagents: true,
+    autoCommitAccepted: true,
     artifactsEnabled: true,
     artifactMaxFileBytes: 321,
   }),
@@ -238,6 +241,7 @@ assert.deepEqual(fileConfig.clientAccess, {
   deniedClients: ["codex"],
 });
 assert.equal(fileConfig.subagents, true);
+assert.equal(fileConfig.autoCommitAccepted, true);
 assert.equal(fileConfig.artifactsEnabled, true);
 assert.equal(fileConfig.artifactMaxFileBytes, 321);
 assert.deepEqual(fileConfig.allowedHosts, [

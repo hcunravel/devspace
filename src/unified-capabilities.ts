@@ -50,7 +50,7 @@ export function directWorkspaceToolsEnabled(config: Pick<ServerConfig, "toolMode
 }
 
 export function unifiedWorkspaceCapabilities(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled" | "autoCommitAccepted">,
 ): UnifiedWorkspaceCapabilities {
   return {
     primaryEntryPoint: "devspace-lab",
@@ -73,7 +73,7 @@ export function unifiedWorkspaceCapabilities(
 }
 
 export function unifiedWorkspaceInstruction(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled" | "autoCommitAccepted">,
 ): string {
   const capabilities = unifiedWorkspaceCapabilities(config);
   return [
@@ -89,7 +89,9 @@ export function unifiedWorkspaceInstruction(
     "Use edit for exact unique replacements and write only for new files or intentional full rewrites.",
     "Use bash only for tests, builds, Git inspection, search, and read-only environment inspection. Do not use shell redirection, heredocs, tee, in-place editors, interpreter snippets, or generated scripts to modify files.",
     "Before starting a Codex subagent, check live quota and require explicit override for CAUTION, BLOCKED, or unavailable results.",
-    "After PASS acceptance, use commit_accepted_task preview first and commit only after explicit user confirmation.",
+    config.autoCommitAccepted
+      ? "Standing commit authorization is active. After PASS acceptance, call commit_accepted_task without confirm so it commits exactly the accepted files. Never push."
+      : "After PASS acceptance, use commit_accepted_task preview first and commit only after explicit user confirmation.",
     "Keep all paths inside the opened workspace and follow loaded AGENTS.md instructions and nested instruction files.",
   ].join(" ");
 }

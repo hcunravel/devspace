@@ -34,6 +34,7 @@ export interface ServerConfig {
   devspaceSkillsDir: string;
   devspaceAgentsDir: string;
   subagents: boolean;
+  autoCommitAccepted: boolean;
   agentDir: string;
   readOnlyLab: boolean;
   mcpSessionIdleTimeoutMs: number;
@@ -296,6 +297,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       env.DEVSPACE_SUBAGENTS === undefined
         ? files.config.subagents === true
         : parseBoolean(env.DEVSPACE_SUBAGENTS),
+    autoCommitAccepted:
+      env.DEVSPACE_AUTO_COMMIT_ACCEPTED === undefined
+        ? files.config.autoCommitAccepted === true
+        : parseBoolean(env.DEVSPACE_AUTO_COMMIT_ACCEPTED),
     agentDir: resolve(expandHomePath(env.DEVSPACE_AGENT_DIR ?? files.config.agentDir ?? defaultAgentDir())),
     readOnlyLab: parseBoolean(env.DEVSPACE_READ_ONLY_LAB),
     mcpSessionIdleTimeoutMs: parsePositiveInteger(

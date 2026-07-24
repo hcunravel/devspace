@@ -61,16 +61,16 @@ const SYSTEM_SKILLS: SearchableSkill[] = [
   },
   {
     name: "acceptance",
-    description: "Verify a completed Codex task against its source task, evidence, scope, and verification requirements.",
+    description: "Verify completed direct DevSpace or delegated Codex work against its source task, evidence, scope, and verification requirements.",
     source: "system",
     path: "skill://devspace/system/acceptance",
     instructions: [
-      "# DevSpace Acceptance", "", "Use for /acceptance or explicit Codex result验收.",
-      "Read the source codex-task first. Inspect git status, changed files, focused tests, and artifacts needed by the task.",
+      "# DevSpace Acceptance", "", "Use for /acceptance or explicit implementation result验收.",
+      "Read the source task first when one exists. Inspect git status, changed files, focused tests, and artifacts needed by the task.",
       "Do not modify project files during acceptance except writing an acceptance report.",
       "Verdict must be PASS, FAIL, or NEEDS_FIX.",
       "Write the report with create_acceptance_report under reports/devspace-workflow/acceptance/ and include exact acceptedFiles.",
-      "For PASS, preview commit_accepted_task and ask for explicit user confirmation before committing. Never push automatically.",
+      "For PASS, call commit_accepted_task. It follows the server's standing commit policy and still commits only exact accepted files. Never push automatically.",
     ].join("\n"),
   },
 ];

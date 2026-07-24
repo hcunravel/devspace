@@ -10,7 +10,7 @@ export type MilestoneStatus = "draft" | "active" | "blocked" | "completed" | "ar
 export type TaskStatus = "queued" | "active" | "blocked" | "completed" | "archived";
 export type WorkSessionMode = "read_only" | "writer";
 export type WorkSessionStatus = "active" | "checkpointed" | "handed_off" | "closed" | "expired";
-export type ImplementationRoute = "direct" | "delegated";
+export type ImplementationRoute = "direct" | "delegated" | "adaptive";
 export type WorkspaceWritePurpose = "direct" | "delegated" | "commit";
 
 export interface ProductLine {
@@ -552,6 +552,9 @@ export class WorkflowControlPlane {
   private assertWritePurpose(session: WorkSession, purpose: WorkspaceWritePurpose): WorkSession {
     if (session.implementationRoute === "delegated" && purpose === "direct") {
       throw new Error("This Task requires delegated implementation. Direct workspace writes are blocked; retry the Codex Worker or explicitly start a direct implementation session.");
+    }
+    if (session.implementationRoute === "direct" && purpose === "delegated") {
+      throw new Error("This Task requires direct implementation. Start an adaptive or delegated implementation session before calling a coding subagent.");
     }
     return session;
   }

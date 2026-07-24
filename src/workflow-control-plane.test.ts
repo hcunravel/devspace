@@ -70,6 +70,18 @@ try {
   assert.equal(control.getTaskContext(task.id).task.status, "completed");
   assert.equal(control.getTaskContext(task.id).session?.status, "closed");
   assert.equal(control.getPlanByMilestone(milestone.id)?.steps[0]?.status, "completed");
+  const adaptiveTask = control.createTask({ planId: plan.id, title: "Adaptive implementation" });
+  const adaptive = control.startWorkSession({
+    taskId: adaptiveTask.id,
+    workspaceId: "ws_3",
+    workspaceRoot,
+    implementationRoute: "adaptive",
+  });
+  control.authorizeWorkspaceWrite("ws_3", adaptive.id, "direct");
+  control.authorizeWorkspaceWrite("ws_3", adaptive.id, "delegated");
+  control.handoffSession(adaptive.id, { nextStep: "done" });
+  const adaptiveTaskAfterHandoff = control.getTaskContext(adaptiveTask.id).task;
+  control.updateTaskStatus(adaptiveTaskAfterHandoff.id, adaptiveTaskAfterHandoff.revision, "archived");
   const discussion = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "Trading 的长期方向是什么", intent: "discuss" });
   assert.equal(discussion.outcome, "discussion");
   const draft = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "为 Trading 增加风险复核面板", intent: "design" });

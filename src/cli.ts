@@ -333,7 +333,17 @@ function runConfigCommand(args: string[]): void {
     return;
   }
 
-  throw new Error("Supported settings: publicBaseUrl <url|null>, widgets <off|changes|full>.");
+  if (key === "autoCommitAccepted") {
+    if (value !== "true" && value !== "false") {
+      throw new Error("autoCommitAccepted must be true or false.");
+    }
+    writeDevspaceConfig({ ...files.config, autoCommitAccepted: value === "true" });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace and reconnect the MCP App for the commit policy change to take effect.");
+    return;
+  }
+
+  throw new Error("Supported settings: publicBaseUrl <url|null>, widgets <off|changes|full>, autoCommitAccepted <true|false>.");
 }
 
 function publicMcpUrl(publicBaseUrl: string): string {
@@ -361,6 +371,7 @@ function printHelp(): void {
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
       "  devspace config set widgets <off|changes|full>",
+      "  devspace config set autoCommitAccepted <true|false>",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] [--access <policy>] <prompt>",
       "  devspace agents show <id>",
