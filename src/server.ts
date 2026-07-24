@@ -107,6 +107,10 @@ import {
   type WorkspaceWritePurpose,
 } from "./workflow-control-plane.js";
 import {
+  ensureWorkflowRun,
+  finishWorkflowTask,
+} from "./workflow-finalizer.js";
+import {
   buildSubagentTaskPrompt,
   resolveSubagentTask,
 } from "./subagent-workflow.js";
@@ -120,10 +124,7 @@ import { commitAcceptedTask } from "./accepted-commit.js";
 import { collectRuntimeDiagnostics } from "./runtime-diagnostics.js";
 import {
   buildAcceptancePrompt,
-  changedFilesSince,
   parseAcceptanceVerdict,
-  snapshotWorkspaceChanges,
-  type WorkspaceChangeSnapshot,
 } from "./delegated-acceptance.js";
 import {
   createAcceptanceReport,
@@ -375,10 +376,10 @@ function preparedWorkspaceInstruction(
     return "Stop before broad inspection or implementation. Ask only for the concise workflow-direction decision returned by preparation; do not infer scope from an unrelated Goal.";
   }
   if (recommendedAction === "run_subagent_task") {
-    return "Workflow preparation is complete. Default next action: call run_subagent_task with the returned workSessionId and the matching Codex task. Do not implement directly unless the user explicitly requested a small direct edit, no Codex task exists, or quota preflight blocks delegation.";
+    return "Workflow preparation is complete. Default next action: call run_subagent_task with the returned workSessionId and the matching Codex task. The delegated loop finishes through finish_task automatically after acceptance. Do not implement directly unless the user explicitly requested a small direct edit, no Codex task exists, or quota preflight blocks delegation.";
   }
   if (recommendedAction === "implement_with_devspace") {
-    return "The user assigned this task to DevSpace. Inspect the minimum relevant evidence and judge whether the direct edit/write/bash tools can complete and verify the bounded task. If yes, implement directly. If an unsupported capability, material context limit, or unsafe boundary makes completion unreliable, use run_subagent_task as the authorized Codex fallback. Do not delegate merely because Codex is available.";
+    return "The user assigned this task to DevSpace. Inspect the minimum relevant evidence and judge whether the direct edit/write/bash tools can complete and verify the bounded task. If yes, implement directly, then call finish_task with the Writer Session and concrete verification evidence. If an unsupported capability, material context limit, or unsafe boundary makes completion unreliable, use run_subagent_task as the authorized Codex fallback. Do not delegate merely because Codex is available.";
   }
   if (recommendedAction === "continue_design") {
     return "Workflow preparation is complete without a Writer. Continue the requested design using only the relevant project evidence.";
@@ -420,7 +421,7 @@ function serverInstructions(config: ServerConfig): string {
     ? "A standing commit authorization is active: after a PASS acceptance report, commit exactly its accepted files without asking again. Never push."
     : "After PASS acceptance, preview the narrow commit and obtain explicit user confirmation before committing. Never push.";
 
-  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
+  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Every managed implementation must end through finish_task with concrete checks and evidence; it owns acceptance reporting, exact-file commit policy, and Task closure. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
 }
 
 function implementationRoutingDecision(
@@ -617,7 +618,6 @@ async function executeDelegatedWorkflow(input: {
   workSessionId?: string;
   taskRelativePath: string;
   taskContent: string;
-  baselineChanges: WorkspaceChangeSnapshot;
   implementation: ScheduledLocalAgentRun;
   autoAccept: boolean;
   maxRepairAttempts: number;
@@ -710,67 +710,47 @@ async function executeDelegatedWorkflow(input: {
     }
   }
 
-  const finalChanges = await snapshotWorkspaceChanges(input.workspaceRoot).catch(() => new Map<string, string>());
-  const changedFiles = changedFilesSince(input.baselineChanges, finalChanges);
-  if (verdict === "PASS" && changedFiles.length === 0) {
-    verdict = "FAIL";
-    acceptanceResponse += "\n\nNo workspace changes were attributable to this task.\nACCEPTANCE: FAIL";
-  }
-
-  let reportPath: string | undefined;
+  let finished: Awaited<ReturnType<typeof finishWorkflowTask>> | undefined;
+  let finishError: string | undefined;
   try {
-    const report = await createAcceptanceReport({
+    if (!input.workSessionId) {
+      throw new Error("Automated delegated acceptance requires a managed Writer Session.");
+    }
+    finished = await finishWorkflowTask({
+      stateDir: input.config.stateDir,
+      workspaceId: input.workspaceId,
       workspaceRoot: input.workspaceRoot,
+      workSessionId: input.workSessionId,
       source: input.taskRelativePath,
       verdict,
       summary: verdict === "PASS"
         ? `Independent acceptance passed after ${repairAttempts} repair attempt(s).`
         : `Independent acceptance failed after ${repairAttempts} repair attempt(s).`,
-      acceptedFiles: verdict === "PASS" ? changedFiles : [],
       checks: ["Independent codex-qa-tester inspection", "Task-scoped Git change attribution"],
       issues: verdict === "FAIL" ? [acceptanceResponse.slice(-6_000)] : [],
       evidence: verdict === "PASS" ? [acceptanceResponse.slice(-6_000)] : [],
-      nextSteps: verdict === "FAIL" ? ["Review the acceptance findings before resuming the Task."] : ["Review the commit preview and explicitly approve any commit."],
+      nextSteps: verdict === "FAIL"
+        ? ["Review the acceptance findings before resuming the Task."]
+        : ["The accepted commit closes the Task; push remains manual."],
+      actualRoute: "delegated",
+      commitMessage: `chore: accept ${input.taskRelativePath.split("/").at(-1)?.replace(/\.md$/, "") ?? "task"}`.slice(0, 200),
+      autoCommitAccepted: input.config.autoCommitAccepted,
     });
-    if (!report.needsSourceSelection) reportPath = report.relativePath;
   } catch (error) {
-    acceptanceResponse += `\n\nAcceptance report write failed: ${errorMessage(error)}`;
-    verdict = "FAIL";
+    finishError = errorMessage(error);
+    acceptanceResponse += `\n\nWorkflow finalization failed: ${finishError}`;
   }
 
-  let commitResult = "Commit preview unavailable.";
-  let committedFiles: string[] | undefined;
-  if (verdict === "PASS" && reportPath) {
-    try {
-      if (input.config.autoCommitAccepted) {
-        authorizeWorkspaceWrite(input.config, input.workspaceId, input.workSessionId, "commit");
-      }
-      const commit = await commitAcceptedTask({
-        workspaceRoot: input.workspaceRoot,
-        acceptance: reportPath,
-        files: changedFiles,
-        message: `chore: accept ${input.taskRelativePath.split("/").at(-1)?.replace(/\.md$/, "") ?? "task"}`.slice(0, 200),
-        confirm: input.config.autoCommitAccepted,
-      });
-      if (commit.committed) {
-        committedFiles = commit.files;
-        commitResult = `Accepted task committed: ${commit.commit} | ${commit.files.join(", ")}`;
-      } else {
-        commitResult = `Commit preview ready: ${commit.files.join(", ")} | ${commit.message}`;
-      }
-    } catch (error) {
-      commitResult = `${input.config.autoCommitAccepted ? "Automatic commit failed" : "Commit preview unavailable"}: ${errorMessage(error)}`;
-    }
-  }
-
-  recordWorkflowAcceptance(input.config, input.workSessionId, verdict, changedFiles, acceptanceResponse);
-  if (committedFiles && input.workSessionId) {
-    try {
-      withWorkflowControlPlane(input.config, (control) => control.completeTaskAfterCommit(input.workSessionId!, committedFiles!));
-    } catch (error) {
-      commitResult += ` | Workflow close failed: ${errorMessage(error)}`;
-    }
-  }
+  const finalVerdict = finished?.verdict ?? "FAIL";
+  const reportPath = finished?.reportPath;
+  const changedFiles = finished?.changedFiles ?? [];
+  const commitResult = finished?.commit?.committed
+    ? `Accepted task committed: ${finished.commit.commit} | ${finished.commit.files.join(", ")}`
+    : finished?.commit
+      ? `Commit preview ready: ${finished.commit.files.join(", ")} | ${finished.commit.message}`
+      : finishError
+        ? `Workflow finalization failed: ${finishError}`
+        : "No commit was created.";
   const store = createLocalAgentStore(input.config);
   try {
     const current = store.get(input.implementation.agentId);
@@ -779,7 +759,7 @@ async function executeDelegatedWorkflow(input: {
         latestResponse: [
           current.latestResponse,
           "",
-          `Automated acceptance: ${verdict}`,
+          `Automated acceptance: ${finalVerdict}`,
           reportPath ? `Acceptance report: ${reportPath}` : undefined,
           `Attributed files: ${changedFiles.join(", ") || "none"}`,
           commitResult,
@@ -810,38 +790,6 @@ async function runInlineAgent(
     schedulerKind: "in_process",
     schedulerHandle: bootId,
   });
-}
-
-function recordWorkflowAcceptance(
-  config: ServerConfig,
-  workSessionId: string | undefined,
-  verdict: "PASS" | "FAIL",
-  changedFiles: string[],
-  acceptanceResponse: string,
-): void {
-  if (!workSessionId) return;
-  try {
-    withWorkflowControlPlane(config, (control) => {
-      if (verdict === "PASS") {
-        control.checkpointSession(
-          workSessionId,
-          { completed: changedFiles, nextStep: "Review commit preview; complete the Task only after a successful commit." },
-          "acceptance_passed",
-        );
-      } else {
-        control.handoffSession(workSessionId, {
-          blockers: [acceptanceResponse.slice(-2_000)],
-          nextStep: "Review acceptance findings and resume the Task.",
-        });
-      }
-    });
-  } catch (error) {
-    logEvent(config.logging, "warn", "workflow_acceptance_record_failed", {
-      workSessionId,
-      verdict,
-      error: errorMessage(error),
-    });
-  }
 }
 
 function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
@@ -1277,12 +1225,14 @@ function registerWorkflowControlPlaneTools(
   }, async ({ workspaceId, ...input }) => {
     const workspace = workspaces.getWorkspace(workspaceId);
     const routing = implementationRoutingDecision(config, input.request, input.intent, input.implementationRoute);
-    return controlResponse(withWorkflowControlPlane(config, (control) => control.prepareWork({
+    const preparation = withWorkflowControlPlane(config, (control) => control.prepareWork({
       workspaceId,
       workspaceRoot: workspace.root,
       ...input,
       implementationRoute: routing.route,
-    })));
+    }));
+    await ensureRunForPreparation(config, preparation);
+    return controlResponse(preparation);
   });
 
   registerAppTool(server, TOOL_NAMES.workflow.listProductLines, {
@@ -1341,7 +1291,12 @@ function registerWorkflowControlPlaneTools(
     inputSchema: { taskId: z.string(), workspaceId: z.string(), mode: z.enum(["read_only", "writer"]).default("writer") }, outputSchema, ...writeMeta,
   }, async ({ taskId, workspaceId, mode }) => {
     const workspace = workspaces.getWorkspace(workspaceId);
-    return controlResponse(withWorkflowControlPlane(config, (control) => control.startWorkSession({ taskId, workspaceId, workspaceRoot: workspace.root, mode })));
+    const session = withWorkflowControlPlane(
+      config,
+      (control) => control.startWorkSession({ taskId, workspaceId, workspaceRoot: workspace.root, mode }),
+    );
+    if (session.mode === "writer") await ensureWorkflowRun({ stateDir: config.stateDir, session });
+    return controlResponse(session);
   });
 
   registerAppTool(server, TOOL_NAMES.workflow.resumeTask, {
@@ -1349,13 +1304,101 @@ function registerWorkflowControlPlaneTools(
     inputSchema: { taskId: z.string(), workspaceId: z.string() }, outputSchema, ...writeMeta,
   }, async ({ taskId, workspaceId }) => {
     const workspace = workspaces.getWorkspace(workspaceId);
-    return controlResponse(withWorkflowControlPlane(config, (control) => control.resumeTask({ taskId, workspaceId, workspaceRoot: workspace.root })));
+    const context = withWorkflowControlPlane(
+      config,
+      (control) => control.resumeTask({ taskId, workspaceId, workspaceRoot: workspace.root }),
+    );
+    await ensureWorkflowRun({ stateDir: config.stateDir, session: context.session });
+    return controlResponse(context);
   });
 
   registerAppTool(server, TOOL_NAMES.workflow.showWorkSession, {
     title: "Show work session", description: "Read the Product Line, Goal, Milestone, Plan, Task, Session, and latest Checkpoint recovery context.",
     inputSchema: { workSessionId: z.string() }, outputSchema, ...readMeta,
   }, async ({ workSessionId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.getSessionContext(workSessionId))));
+
+  registerAppTool(server, TOOL_NAMES.workflow.finishTask, {
+    title: "Finish task",
+    description:
+      "Finish a managed direct DevSpace implementation through the authoritative Workflow Run. It attributes files from the preparation baseline, writes the acceptance report, applies the standing PASS-gated commit policy, and closes the Task only after a successful commit. FAIL or NEEDS_FIX records a checkpoint without committing or closing the Writer.",
+    inputSchema: {
+      workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+      workSessionId: z.string().describe("Active Writer Session returned by open_workspace or prepare_work."),
+      verdict: z.enum(["PASS", "FAIL", "NEEDS_FIX"]),
+      summary: z.string().min(1),
+      source: z.string().optional().describe("Optional matching Codex task path when this direct work implements an existing task report."),
+      checks: z.array(z.string()).default([]).describe("Commands or deterministic checks actually run."),
+      issues: z.array(z.string()).default([]),
+      evidence: z.array(z.string()).default([]).describe("Concrete outputs or artifacts supporting the verdict."),
+      nextSteps: z.array(z.string()).default([]),
+      commitMessage: z.string().min(1).max(200).optional(),
+    },
+    outputSchema: resultOutputSchema({
+      verdict: z.enum(["PASS", "FAIL", "NEEDS_FIX"]),
+      changedFiles: z.array(z.string()),
+      reportPath: z.string(),
+      committed: z.boolean(),
+      commit: z.string().optional(),
+      taskCompleted: z.boolean(),
+      runId: z.string(),
+      runStatus: z.string(),
+    }),
+    ...toolWidgetDescriptorMeta(config, "shell"),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  }, async ({ workspaceId, workSessionId, verdict, summary, source, checks, issues, evidence, nextSteps, commitMessage }) => {
+    const startedAt = performance.now();
+    const workspace = workspaces.getWorkspace(workspaceId);
+    const finished = await finishWorkflowTask({
+      stateDir: config.stateDir,
+      workspaceId,
+      workspaceRoot: workspace.root,
+      workSessionId,
+      verdict,
+      summary,
+      source,
+      checks,
+      issues,
+      evidence,
+      nextSteps,
+      actualRoute: "direct",
+      commitMessage,
+      autoCommitAccepted: config.autoCommitAccepted,
+    });
+    const result = [
+      `Task finish verdict: ${finished.verdict}`,
+      `Workflow Run: ${finished.run.id} (${finished.run.status})`,
+      `Acceptance: ${finished.reportPath}`,
+      `Attributed files: ${finished.changedFiles.join(", ") || "none"}`,
+      finished.commit?.committed
+        ? `Committed: ${finished.commit.commit}`
+        : finished.verdict === "PASS"
+          ? "Commit preview ready; Task remains open."
+          : "No commit; Writer remains open for repair.",
+      `Task completed: ${finished.taskCompleted}`,
+      "Push: not performed",
+    ].join("\n");
+    logToolCall(config, {
+      tool: TOOL_NAMES.workflow.finishTask,
+      workspaceId,
+      path: finished.reportPath,
+      success: finished.verdict === "PASS",
+      durationMs: Math.round(performance.now() - startedAt),
+    });
+    return {
+      content: [textBlock(result)],
+      structuredContent: {
+        result,
+        verdict: finished.verdict,
+        changedFiles: finished.changedFiles,
+        reportPath: finished.reportPath,
+        committed: finished.commit?.committed ?? false,
+        commit: finished.commit?.commit,
+        taskCompleted: finished.taskCompleted,
+        runId: finished.run.id,
+        runStatus: finished.run.status,
+      },
+    };
+  });
 
   for (const [name, title, reason] of [
     [TOOL_NAMES.workflow.checkpointSession, "Checkpoint session", "checkpoint"],
@@ -1376,6 +1419,15 @@ function registerWorkflowControlPlaneTools(
 function withWorkflowControlPlane<T>(config: ServerConfig, run: (control: WorkflowControlPlane) => T): T {
   const control = new WorkflowControlPlane(config.stateDir);
   try { return run(control); } finally { control.close(); }
+}
+
+async function ensureRunForPreparation(
+  config: ServerConfig,
+  preparation: PrepareWorkResult,
+): Promise<void> {
+  const session = preparation.context?.session;
+  if (!session || session.mode !== "writer" || session.status !== "active") return;
+  await ensureWorkflowRun({ stateDir: config.stateDir, session });
 }
 
 function requireWorkspace(workspaces: WorkspaceRegistry, workspaceId: string | undefined) {
@@ -1557,6 +1609,7 @@ export function createMcpServer(
         verification,
         implementationRoute: routingDecision.route,
       }));
+      await ensureRunForPreparation(config, preparation);
       const recommendedAction = recommendedActionForPreparation(preparation, intent);
       const workSessionId = preparation.context?.session?.id;
       if (config.widgets === "changes") {
@@ -2790,10 +2843,25 @@ export function createMcpServer(
         store.close();
       }
 
-      if (effectivePolicy !== "read_only") authorizeWorkspaceWrite(config, workspaceId, workSessionId, "delegated");
-      const baselineChanges = autoAccept
-        ? await snapshotWorkspaceChanges(workspace.root)
-        : new Map<string, string>();
+      if (effectivePolicy !== "read_only") {
+        authorizeWorkspaceWrite(config, workspaceId, workSessionId, "delegated");
+        if (autoAccept && !workSessionId) {
+          throw new Error(
+            "Automatic delegated acceptance requires a managed Writer Session. Open or prepare the implementation Task first.",
+          );
+        }
+      }
+      if (workSessionId) {
+        const context = withWorkflowControlPlane(
+          config,
+          (control) => control.getSessionContext(workSessionId),
+        );
+        await ensureWorkflowRun({
+          stateDir: config.stateDir,
+          session: context.session,
+          actualRoute: effectivePolicy === "read_only" ? undefined : "delegated",
+        });
+      }
 
       const record = await localAgentRunner.start({
         workspaceId,
@@ -2818,7 +2886,6 @@ export function createMcpServer(
               workSessionId,
               taskRelativePath: resolvedTask.relativePath,
               taskContent: resolvedTask.content,
-              baselineChanges,
               implementation: run,
               autoAccept,
               maxRepairAttempts,

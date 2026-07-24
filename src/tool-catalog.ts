@@ -14,7 +14,7 @@ export const TOOL_NAMES = {
     getPlan: "get_plan", updatePlan: "update_plan", getGoal: "get_goal", createGoal: "create_goal",
     updateGoal: "update_goal", writeReport: "write_workflow_report", createAcceptance: "create_acceptance_report",
     commitAccepted: "commit_accepted_task", createCodexTask: "create_codex_task",
-    prepareWork: "prepare_work",
+    prepareWork: "prepare_work", finishTask: "finish_task",
     listProductLines: "list_product_lines", createProductLine: "create_product_line", openProductLine: "open_product_line",
     listGoals: "list_goals", createMilestone: "create_milestone", listMilestones: "list_milestones", activateMilestone: "activate_milestone",
     createTask: "create_task", listTasks: "list_tasks", updateTask: "update_task",
@@ -36,6 +36,7 @@ export interface ToolCatalogEntry {
 const always = () => true;
 const compactWorkflowTools = new Set<string>([
   TOOL_NAMES.workflow.prepareWork,
+  TOOL_NAMES.workflow.finishTask,
   TOOL_NAMES.workflow.runSkill,
   TOOL_NAMES.workflow.getPlan,
   TOOL_NAMES.workflow.getGoal,

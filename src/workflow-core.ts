@@ -234,6 +234,8 @@ export async function createCodexTask(input: {
 export async function createAcceptanceReport(input: {
   workspaceRoot: string;
   source?: string;
+  allowMissingSource?: boolean;
+  includeReportInAcceptedFiles?: boolean;
   verdict: AcceptanceVerdict;
   summary: string;
   acceptedFiles?: string[];
@@ -243,7 +245,11 @@ export async function createAcceptanceReport(input: {
   nextSteps?: string[];
   content?: string;
 }): Promise<AcceptanceReportCreated | CodexTaskSourceSelection> {
-  const source = await selectAcceptanceSource(input.workspaceRoot, input.source);
+  const source = await selectAcceptanceSource(
+    input.workspaceRoot,
+    input.source,
+    input.allowMissingSource === true,
+  );
   if (source.needsSourceSelection) return source;
 
   const sourceText = source.path ? await readFile(source.path, "utf8") : "";
@@ -252,16 +258,20 @@ export async function createAcceptanceReport(input: {
   await mkdir(dir, { recursive: true });
   const file = `${input.verdict.toLowerCase()}_${slugify(sourceName)}_${dateStamp()}.md`;
   const path = resolve(dir, file);
+  const relativePath = relative(input.workspaceRoot, path);
   assertWorkflowWritable(input.workspaceRoot, path);
+  const acceptedFiles = input.includeReportInAcceptedFiles
+    ? Array.from(new Set([...(input.acceptedFiles ?? []), relativePath]))
+    : input.acceptedFiles ?? [];
   const content = input.content?.trim()
-    ? ensureAcceptedFilesSection(input.content.trim(), input.acceptedFiles ?? [])
+    ? ensureAcceptedFilesSection(input.content.trim(), acceptedFiles)
     : acceptanceReportDocument({
         workspaceRoot: input.workspaceRoot,
         sourcePath: source.path,
         sourceText,
         verdict: input.verdict,
         summary: input.summary,
-        acceptedFiles: input.acceptedFiles ?? [],
+        acceptedFiles,
         checks: input.checks ?? [],
         issues: input.issues ?? [],
         evidence: input.evidence ?? [],
@@ -271,7 +281,7 @@ export async function createAcceptanceReport(input: {
   return {
     needsSourceSelection: false,
     path,
-    relativePath: relative(input.workspaceRoot, path),
+    relativePath,
     sourcePath: source.path,
     verdict: input.verdict,
   };
@@ -390,9 +400,11 @@ async function selectCodexTaskSource(
 async function selectAcceptanceSource(
   workspaceRoot: string,
   source?: string,
+  allowMissingSource = false,
 ): Promise<{ needsSourceSelection: false; path?: string } | CodexTaskSourceSelection> {
   const candidates = await reportCandidates(workspaceRoot, ["codex-task"]);
   if (source) return matchReportCandidate(workspaceRoot, candidates, source, "codex-task");
+  if (allowMissingSource) return { needsSourceSelection: false };
   if (candidates.length === 0) {
     return {
       needsSourceSelection: true,

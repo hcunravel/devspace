@@ -142,6 +142,7 @@ try {
     "get_plan",
     "update_plan",
     "prepare_work",
+    "finish_task",
     "create_codex_task",
     "create_acceptance_report",
     "commit_accepted_task",

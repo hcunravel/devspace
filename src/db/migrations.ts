@@ -52,6 +52,11 @@ const migrations: Migration[] = [
     name: "workflow-implementation-route",
     up: migrateWorkflowImplementationRoute,
   },
+  {
+    version: 10,
+    name: "workflow-run-ledger",
+    up: migrateWorkflowRunLedger,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -229,6 +234,42 @@ function migrateLocalAgentWorkflowLineage(sqlite: Database.Database): void {
 function migrateWorkflowImplementationRoute(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "workflow_work_sessions", "implementation_route", "text not null default 'direct'");
   addColumnIfMissing(sqlite, "workflow_tasks", "lineage_status", "text not null default 'legacy'");
+}
+
+function migrateWorkflowRunLedger(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workflow_runs (
+      id text primary key,
+      task_id text not null references workflow_tasks(id) on delete cascade,
+      work_session_id text not null unique references workflow_work_sessions(id) on delete cascade,
+      workspace_id text not null,
+      workspace_root text not null,
+      requested_route text not null check(requested_route in ('direct', 'delegated', 'adaptive')),
+      actual_route text check(actual_route in ('direct', 'delegated')),
+      status text not null check(status in ('active', 'accepting', 'accepted', 'failed', 'committed', 'cancelled')),
+      baseline_json text not null,
+      acceptance_path text,
+      commit_sha text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists workflow_runs_task_idx
+      on workflow_runs(task_id, updated_at desc);
+    create index if not exists workflow_runs_workspace_idx
+      on workflow_runs(workspace_id, updated_at desc);
+
+    create table if not exists workflow_run_events (
+      id integer primary key autoincrement,
+      run_id text not null references workflow_runs(id) on delete cascade,
+      sequence integer not null,
+      kind text not null,
+      payload_json text not null,
+      created_at text not null,
+      unique(run_id, sequence)
+    );
+    create index if not exists workflow_run_events_run_idx
+      on workflow_run_events(run_id, sequence);
+  `);
 }
 
 function migrateDurableWorkflowState(sqlite: Database.Database): void {
