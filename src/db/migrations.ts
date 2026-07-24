@@ -47,6 +47,11 @@ const migrations: Migration[] = [
     name: "local-agent-workflow-lineage",
     up: migrateLocalAgentWorkflowLineage,
   },
+  {
+    version: 9,
+    name: "workflow-implementation-route",
+    up: migrateWorkflowImplementationRoute,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -221,6 +226,11 @@ function migrateLocalAgentWorkflowLineage(sqlite: Database.Database): void {
     on local_agent_sessions(parent_agent_id, created_at)`);
 }
 
+function migrateWorkflowImplementationRoute(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "workflow_work_sessions", "implementation_route", "text not null default 'direct'");
+  addColumnIfMissing(sqlite, "workflow_tasks", "lineage_status", "text not null default 'legacy'");
+}
+
 function migrateDurableWorkflowState(sqlite: Database.Database): void {
   sqlite.exec(`
     create table if not exists workflow_states (
@@ -345,7 +355,7 @@ function migrateWorkflowControlPlane(sqlite: Database.Database): void {
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "local_agent_sessions",
+  table: "workspace_sessions" | "local_agent_sessions" | "workflow_work_sessions" | "workflow_tasks",
   column: string,
   definition: string,
 ): void {

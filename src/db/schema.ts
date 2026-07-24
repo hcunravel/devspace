@@ -144,13 +144,15 @@ export const workflowPlans = sqliteTable("workflow_plans", {
 
 export const workflowTasks = sqliteTable("workflow_tasks", {
   id: text("id").primaryKey(), planId: text("plan_id").notNull(), title: text("title").notNull(), scopeJson: text("scope_json").notNull(),
-  planStepIdsJson: text("plan_step_ids_json").notNull(), status: text("status").notNull(), revision: integer("revision").notNull(),
+  planStepIdsJson: text("plan_step_ids_json").notNull(), lineageStatus: text("lineage_status").notNull().default("legacy"),
+  status: text("status").notNull(), revision: integer("revision").notNull(),
   createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
 });
 
 export const workflowWorkSessions = sqliteTable("workflow_work_sessions", {
   id: text("id").primaryKey(), taskId: text("task_id").notNull(), workspaceId: text("workspace_id").notNull(),
   workspaceRoot: text("workspace_root").notNull(), mode: text("mode").notNull(), status: text("status").notNull(),
+  implementationRoute: text("implementation_route").notNull().default("direct"),
   leaseExpiresAt: text("lease_expires_at"), revision: integer("revision").notNull(), createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
 });
 

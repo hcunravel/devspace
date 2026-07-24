@@ -10,6 +10,14 @@ try {
   const stateDir = join(root, "state");
   const workspaceRoot = join(root, "workspace");
   const control = new WorkflowControlPlane(stateDir);
+  const unmatchedDiscussion = control.prepareWork({
+    workspaceId: "ws_1",
+    workspaceRoot,
+    request: "先了解这个项目的架构",
+    intent: "discuss",
+  });
+  assert.equal(unmatchedDiscussion.outcome, "discussion");
+  assert.equal(control.listProductLines().length, 0);
   const proposed = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "建立健康管理系统", result: "建立健康管理系统", intent: "implement" });
   assert.equal(proposed.outcome, "confirmation_required");
   assert.match(proposed.proposal?.slug ?? "", /^product-/);
@@ -36,23 +44,31 @@ try {
   });
   assert.throws(() => control.putPlan(milestone.id, 0, { ...plan, title: "stale" }), /revision conflict/);
   const task = control.createTask({ planId: plan.id, title: "Implement", planStepIds: [plan.steps[0]!.stepId!] });
+  const misplacedLegacyTask = control.createTask({ planId: plan.id, title: "实现招聘雷达数据闭环", lineageStatus: "legacy" });
+  const misplacedRequest = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "实现招聘雷达数据闭环", intent: "design" });
+  assert.equal(misplacedRequest.outcome, "confirmation_required");
+  control.updateTaskStatus(misplacedLegacyTask.id, misplacedLegacyTask.revision, "archived");
   const first = control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot });
   assert.equal(first.mode, "writer");
   assert.throws(() => control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot }), /active Writer/);
   control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot, mode: "read_only" });
   const checkpoint = control.handoffSession(first.id, { completed: ["implementation"], nextStep: "verify" });
   assert.equal(checkpoint.reason, "handoff");
-  const prepared = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "继续上次的任务", intent: "implement" });
+  const prepared = control.prepareWork({ workspaceId: "ws_2", workspaceRoot, request: "继续上次的任务", intent: "implement" });
   assert.equal(prepared.outcome, "resumed");
   const resumed = prepared.context!;
   assert.equal(resumed.checkpoint?.id, checkpoint.id);
   assert.equal(resumed.task.id, task.id);
   assert.equal(resumed.productLine.id, productLine.id);
   assert.ok(resumed.session);
-  control.assertWriter(resumed.session!.id, "ws_1");
-  control.closeWorkSession(resumed.session!.id, { completed: ["verified"] });
-  const currentTask = control.listTasks(plan.id)[0]!;
-  control.updateTaskStatus(currentTask.id, currentTask.revision, "completed");
+  assert.equal(resumed.session!.implementationRoute, "delegated");
+  assert.throws(() => control.authorizeWorkspaceWrite("ws_2", resumed.session!.id), /requires delegated implementation/);
+  control.authorizeWorkspaceWrite("ws_2", resumed.session!.id, "delegated");
+  control.checkpointSession(resumed.session!.id, { completed: ["verified"] }, "acceptance_passed");
+  assert.equal(control.getTaskContext(task.id).task.status, "active");
+  control.completeTaskAfterCommit(resumed.session!.id, ["src/example.ts"]);
+  assert.equal(control.getTaskContext(task.id).task.status, "completed");
+  assert.equal(control.getTaskContext(task.id).session?.status, "closed");
   assert.equal(control.getPlanByMilestone(milestone.id)?.steps[0]?.status, "completed");
   const discussion = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "Trading 的长期方向是什么", intent: "discuss" });
   assert.equal(discussion.outcome, "discussion");
@@ -64,7 +80,12 @@ try {
   const ambiguous = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "并行方案", intent: "design" });
   assert.equal(ambiguous.outcome, "ambiguous");
   assert.equal(ambiguous.candidates?.length, 2);
-  const unrelated = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "建立家庭菜谱系统", intent: "design" });
+  const unrelated = control.prepareWork({
+    workspaceId: "ws_1",
+    workspaceRoot,
+    request: "为招聘雷达实现 agent 数据闭环",
+    intent: "design",
+  });
   assert.equal(unrelated.outcome, "confirmation_required");
   control.close();
 

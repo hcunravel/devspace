@@ -10,6 +10,8 @@ export type MilestoneStatus = "draft" | "active" | "blocked" | "completed" | "ar
 export type TaskStatus = "queued" | "active" | "blocked" | "completed" | "archived";
 export type WorkSessionMode = "read_only" | "writer";
 export type WorkSessionStatus = "active" | "checkpointed" | "handed_off" | "closed" | "expired";
+export type ImplementationRoute = "direct" | "delegated";
+export type WorkspaceWritePurpose = "direct" | "delegated" | "commit";
 
 export interface ProductLine {
   id: string; slug: string; name: string; description: string; status: ProductLineStatus;
@@ -24,11 +26,12 @@ export interface Milestone {
 export interface WorkflowPlanRecord extends WorkflowPlan { id: string; milestoneId: string }
 export interface WorkflowTask {
   id: string; planId: string; title: string; scope: string[]; planStepIds: string[];
-  status: TaskStatus; revision: number; createdAt: string; updatedAt: string;
+  lineageStatus: "legacy" | "verified"; status: TaskStatus; revision: number; createdAt: string; updatedAt: string;
 }
 export interface WorkSession {
   id: string; taskId: string; workspaceId: string; workspaceRoot: string; mode: WorkSessionMode;
-  status: WorkSessionStatus; leaseExpiresAt?: string; revision: number; createdAt: string; updatedAt: string;
+  status: WorkSessionStatus; implementationRoute: ImplementationRoute; leaseExpiresAt?: string;
+  revision: number; createdAt: string; updatedAt: string;
 }
 export interface CheckpointSummary {
   completed?: string[]; decisions?: string[]; remaining?: string[]; risks?: string[]; blockers?: string[]; nextStep?: string;
@@ -51,6 +54,7 @@ export interface PrepareWorkInput {
   result?: string;
   boundaries?: string[];
   verification?: string[];
+  implementationRoute?: ImplementationRoute;
 }
 export interface PrepareWorkResult {
   outcome: "discussion" | "resumed" | "drafted" | "started" | "ambiguous" | "confirmation_required";
@@ -104,13 +108,13 @@ export class WorkflowControlPlane {
 
   prepareWork(input: PrepareWorkInput): PrepareWorkResult {
     const productLines = this.listProductLines().filter((candidate) => candidate.status === "active");
-    const taskCandidates = this.workflowTaskCandidates(input.workspaceId, input.request);
+    const taskCandidates = this.workflowTaskCandidates(input.workspaceId, input.workspaceRoot, input.request);
     const selectedTask = selectUniqueCandidate(taskCandidates);
     if (selectedTask) {
       const context = this.getTaskContext(selectedTask.task.id);
       if (input.intent === "implement") {
         try {
-          const resumed = this.resumeTask({ taskId: context.task.id, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot });
+          const resumed = this.resumeTask({ taskId: context.task.id, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, implementationRoute: input.implementationRoute ?? "delegated" });
           return { outcome: "resumed", message: `Resumed ${context.task.title}.`, context: resumed, recoveryCard: recoveryCard(resumed) };
         } catch (error) {
           if (/active Writer Session/.test(errorMessage(error))) {
@@ -127,10 +131,23 @@ export class WorkflowControlPlane {
 
     const productCandidates = productLines.map((productLine) => {
       const semantic = matchScore(input.request, `${productLine.name} ${productLine.slug} ${this.activeGoalRow(productLine.id)?.payload_json ?? ""}`);
-      return { productLine, score: semantic + (semantic > 0 && this.productLineUsesWorkspace(productLine.id, input.workspaceId) ? 0.25 : 0) };
+      return {
+        productLine,
+        score: semantic + (
+          semantic > 0 && this.productLineUsesWorkspace(productLine.id, input.workspaceId, input.workspaceRoot)
+            ? 0.25
+            : 0
+        ),
+      };
     }).sort((left, right) => right.score - left.score || right.productLine.updatedAt.localeCompare(left.productLine.updatedAt));
     const selectedProduct = selectUniqueCandidate(productCandidates);
     if (!selectedProduct) {
+      if (input.intent === "discuss") {
+        return {
+          outcome: "discussion",
+          message: "No durable workflow matched this discussion; no Product Line or Task was created.",
+        };
+      }
       if (productCandidates.length > 1 && productCandidates[0]!.score > 0) {
         return { outcome: "ambiguous", message: "Multiple Product Lines could own this result.", candidates: productCandidates.slice(0, 3).map(({ productLine }) => ({ productLineId: productLine.id, productLine: productLine.name })) };
       }
@@ -158,7 +175,7 @@ export class WorkflowControlPlane {
       const context = this.getTaskContext(task.id);
       return { outcome: "drafted", message: `Saved a draft Task under ${opened.productLine.name}; no Writer was acquired.`, context, recoveryCard: recoveryCard(context) };
     }
-    const context = this.resumeTask({ taskId: task.id, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot });
+    const context = this.resumeTask({ taskId: task.id, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, implementationRoute: input.implementationRoute ?? "delegated" });
     return { outcome: "started", message: `Started ${task.title}.`, context, recoveryCard: recoveryCard(context) };
   }
 
@@ -263,14 +280,14 @@ export class WorkflowControlPlane {
     return row ? readPlan(row) : undefined;
   }
 
-  createTask(input: { planId: string; title: string; scope?: string[]; planStepIds?: string[] }): WorkflowTask {
+  createTask(input: { planId: string; title: string; scope?: string[]; planStepIds?: string[]; lineageStatus?: "legacy" | "verified" }): WorkflowTask {
     const now = isoNow();
     const task: WorkflowTask = { id: `task_${randomUUID()}`, planId: input.planId, title: input.title.trim(), scope: input.scope ?? [],
-      planStepIds: input.planStepIds ?? [], status: "queued", revision: 1, createdAt: now, updatedAt: now };
+      planStepIds: input.planStepIds ?? [], lineageStatus: input.lineageStatus ?? "verified", status: "queued", revision: 1, createdAt: now, updatedAt: now };
     this.requirePlan(input.planId);
     this.database.sqlite.prepare(`insert into workflow_tasks
-      (id, plan_id, title, scope_json, plan_step_ids_json, status, revision, created_at, updated_at) values (?, ?, ?, ?, ?, 'queued', 1, ?, ?)`)
-      .run(task.id, task.planId, task.title, JSON.stringify(task.scope), JSON.stringify(task.planStepIds), now, now);
+      (id, plan_id, title, scope_json, plan_step_ids_json, lineage_status, status, revision, created_at, updated_at) values (?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?)`)
+      .run(task.id, task.planId, task.title, JSON.stringify(task.scope), JSON.stringify(task.planStepIds), task.lineageStatus, now, now);
     this.event(undefined, "task", task.id, "created", task);
     return task;
   }
@@ -303,7 +320,7 @@ export class WorkflowControlPlane {
     return transaction.immediate();
   }
 
-  startWorkSession(input: { taskId: string; workspaceId: string; workspaceRoot: string; mode?: WorkSessionMode }): WorkSession {
+  startWorkSession(input: { taskId: string; workspaceId: string; workspaceRoot: string; mode?: WorkSessionMode; implementationRoute?: ImplementationRoute }): WorkSession {
     const transaction = this.database.sqlite.transaction(() => {
       this.requireTask(input.taskId);
       this.expireLeases(input.taskId);
@@ -311,7 +328,8 @@ export class WorkflowControlPlane {
       if (mode === "writer" && this.activeWriter(input.taskId)) throw new Error("Task already has an active Writer Session. Handoff or wait for lease expiry before resuming.");
       const now = isoNow();
       const session: WorkSession = { id: `wsn_${randomUUID()}`, taskId: input.taskId, workspaceId: input.workspaceId,
-        workspaceRoot: input.workspaceRoot, mode, status: "active", leaseExpiresAt: mode === "writer" ? leaseExpiry() : undefined,
+        workspaceRoot: input.workspaceRoot, mode, status: "active", implementationRoute: input.implementationRoute ?? "direct",
+        leaseExpiresAt: mode === "writer" ? leaseExpiry() : undefined,
         revision: 1, createdAt: now, updatedAt: now };
       this.insertSession(session);
       this.database.sqlite.prepare("update workflow_tasks set status = 'active', revision = revision + 1, updated_at = ? where id = ? and status = 'queued'").run(now, input.taskId);
@@ -321,7 +339,7 @@ export class WorkflowControlPlane {
     return transaction.immediate();
   }
 
-  resumeTask(input: { taskId: string; workspaceId: string; workspaceRoot: string }): WorkSessionContext {
+  resumeTask(input: { taskId: string; workspaceId: string; workspaceRoot: string; implementationRoute?: ImplementationRoute }): WorkSessionContext {
     const session = this.startWorkSession({ ...input, mode: "writer" });
     return this.getSessionContext(session.id);
   }
@@ -349,9 +367,19 @@ export class WorkflowControlPlane {
   }
 
   checkpointSession(workSessionId: string, summary: CheckpointSummary = {}, reason = "explicit"): WorkflowCheckpoint {
-    const session = this.requireSession(workSessionId);
-    if (session.status !== "active") throw new Error("Only an active Session can be checkpointed.");
-    return this.createCheckpoint(session, reason, summary);
+    const transaction = this.database.sqlite.transaction(() => {
+      const session = this.requireSession(workSessionId);
+      if (session.status !== "active") throw new Error("Only an active Session can be checkpointed.");
+      const checkpoint = this.createCheckpoint(session, reason, summary);
+      if (session.mode === "writer") {
+        const now = isoNow();
+        this.database.sqlite.prepare("update workflow_work_sessions set lease_expires_at = ?, revision = revision + 1, updated_at = ? where id = ?")
+          .run(leaseExpiry(), now, workSessionId);
+      }
+      this.event(undefined, "work_session", workSessionId, "checkpointed", { checkpointId: checkpoint.id, reason });
+      return checkpoint;
+    });
+    return transaction.immediate();
   }
 
   handoffSession(workSessionId: string, summary: CheckpointSummary = {}): WorkflowCheckpoint {
@@ -394,16 +422,32 @@ export class WorkflowControlPlane {
     return transaction.immediate();
   }
 
-  authorizeWorkspaceWrite(workspaceId: string, workSessionId?: string): WorkSession | undefined {
+  authorizeWorkspaceWrite(workspaceId: string, workSessionId?: string, purpose: WorkspaceWritePurpose = "direct"): WorkSession | undefined {
     const rows = this.database.sqlite.prepare(
       "select * from workflow_work_sessions where workspace_id = ? and mode = 'writer' and status = 'active' order by updated_at desc",
     ).all(workspaceId) as Row[];
     const live = rows.filter((row) => row.lease_expires_at && Date.parse(String(row.lease_expires_at)) > Date.now());
     if (rows.length > 0 && live.length === 0 && !workSessionId) throw new Error("The Workspace writer lease expired. Call resume_task before further writes.");
-    if (live.length === 0) return workSessionId ? this.assertWriter(workSessionId, workspaceId) : undefined;
+    if (live.length === 0) return workSessionId ? this.assertWritePurpose(this.assertWriter(workSessionId, workspaceId), purpose) : undefined;
     if (!workSessionId) throw new Error("This Workspace has an active workflow Writer. Pass its workSessionId for write operations.");
     if (!live.some((row) => String(row.id) === workSessionId)) throw new Error("Another Work Session owns the Workspace writer lease.");
-    return this.assertWriter(workSessionId, workspaceId);
+    return this.assertWritePurpose(this.assertWriter(workSessionId, workspaceId), purpose);
+  }
+
+  completeTaskAfterCommit(workSessionId: string, committedFiles: string[]): WorkflowTask {
+    const transaction = this.database.sqlite.transaction(() => {
+      const session = this.requireSession(workSessionId);
+      if (session.mode !== "writer" || session.status !== "active") throw new Error("An active Writer Session is required to complete a committed Task.");
+      const checkpoint = this.createCheckpoint(session, "commit", { completed: committedFiles, nextStep: "Task committed and closed." });
+      const now = isoNow();
+      this.database.sqlite.prepare("update workflow_work_sessions set status = 'closed', lease_expires_at = null, revision = revision + 1, updated_at = ? where id = ?")
+        .run(now, workSessionId);
+      const task = this.requireTask(session.taskId);
+      const completed = this.updateTaskStatus(task.id, task.revision, "completed");
+      this.event(undefined, "work_session", workSessionId, "committed", { checkpointId: checkpoint.id, files: committedFiles });
+      return completed;
+    });
+    return transaction.immediate();
   }
 
   migrateLegacyWorkspace(workspaceId: string, workspaceRoot: string): ProductLine | undefined {
@@ -459,28 +503,35 @@ export class WorkflowControlPlane {
   private activeWriter(taskId: string): Row | undefined { return this.database.sqlite.prepare("select * from workflow_work_sessions where task_id = ? and mode = 'writer' and status = 'active'").get(taskId) as Row | undefined; }
   private activeGoalRow(productLineId: string): Row | undefined { return this.database.sqlite.prepare("select * from workflow_goals where product_line_id = ? and status = 'active'").get(productLineId) as Row | undefined; }
   private activeMilestoneRow(productLineId: string): Row | undefined { return this.database.sqlite.prepare("select * from workflow_milestones where product_line_id = ? and status = 'active'").get(productLineId) as Row | undefined; }
-  private productLineUsesWorkspace(productLineId: string, workspaceId: string): boolean {
-    return Boolean(this.database.sqlite.prepare("select 1 from product_line_workspaces where product_line_id = ? and workspace_id = ?").get(productLineId, workspaceId));
+  private productLineUsesWorkspace(productLineId: string, workspaceId: string, workspaceRoot: string): boolean {
+    return Boolean(this.database.sqlite.prepare(
+      "select 1 from product_line_workspaces where product_line_id = ? and (workspace_id = ? or workspace_root = ?)",
+    ).get(productLineId, workspaceId, workspaceRoot));
   }
-  private workflowTaskCandidates(workspaceId: string, request: string): TaskCandidate[] {
-    const rows = this.database.sqlite.prepare(`select t.*, p.payload_json as plan_payload, m.title as milestone_title,
+  private workflowTaskCandidates(workspaceId: string, workspaceRoot: string, request: string): TaskCandidate[] {
+    const rows = this.database.sqlite.prepare(`select t.*, p.payload_json as plan_payload, g.payload_json as goal_payload, m.title as milestone_title,
       m.outcome as milestone_outcome, pl.id as product_line_id, pl.name as product_line_name,
-      exists(select 1 from product_line_workspaces b where b.product_line_id = pl.id and b.workspace_id = ?) as workspace_match
+      exists(select 1 from product_line_workspaces b
+        where b.product_line_id = pl.id and (b.workspace_id = ? or b.workspace_root = ?)) as workspace_match
       from workflow_tasks t
       join workflow_plans p on p.id = t.plan_id
       join workflow_milestones m on m.id = p.milestone_id
+      join workflow_goals g on g.id = m.goal_id
       join product_lines pl on pl.id = m.product_line_id
       where t.status in ('queued', 'active', 'blocked')
-      order by t.updated_at desc`).all(workspaceId) as Row[];
+      order by t.updated_at desc`).all(workspaceId, workspaceRoot) as Row[];
     const genericResume = /继续|接着|上次|resume|continue/i.test(request);
     return rows.map((row) => {
       const task = readTask(row);
       const plan = json<WorkflowPlan>(row.plan_payload);
-      const text = `${row.product_line_name} ${row.milestone_title} ${row.milestone_outcome} ${plan.title} ${task.title}`;
-      const semantic = matchScore(request, text);
+      const lineageText = `${row.product_line_name} ${row.milestone_title} ${row.milestone_outcome} ${plan.title} ${row.goal_payload}`;
+      const taskSemantic = matchScore(request, `${task.title} ${task.scope.join(" ")}`);
+      const lineageSemantic = matchScore(request, lineageText);
+      const semantic = Math.max(taskSemantic, lineageSemantic);
       const workspaceMatch = Number(row.workspace_match) === 1;
+      const legacyLineageMismatch = task.lineageStatus === "legacy" && !genericResume && taskSemantic > 0 && lineageSemantic < 0.2;
       return { task, productLineId: String(row.product_line_id), productLineName: String(row.product_line_name), outcome: String(row.milestone_outcome),
-        score: semantic + (semantic > 0 && workspaceMatch ? 0.25 : 0) + (genericResume && workspaceMatch ? 0.35 : 0) };
+        score: legacyLineageMismatch ? 0 : semantic + (semantic > 0 && workspaceMatch ? 0.25 : 0) + (genericResume && workspaceMatch ? 0.35 : 0) };
     }).filter((candidate) => candidate.score > 0)
       .sort((left, right) => right.score - left.score || right.task.updatedAt.localeCompare(left.task.updatedAt));
   }
@@ -495,8 +546,14 @@ export class WorkflowControlPlane {
   }
   private insertSession(session: WorkSession): void {
     this.database.sqlite.prepare(`insert into workflow_work_sessions
-      (id, task_id, workspace_id, workspace_root, mode, status, lease_expires_at, revision, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(session.id, session.taskId, session.workspaceId, session.workspaceRoot, session.mode, session.status, session.leaseExpiresAt ?? null, session.revision, session.createdAt, session.updatedAt);
+      (id, task_id, workspace_id, workspace_root, mode, status, implementation_route, lease_expires_at, revision, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(session.id, session.taskId, session.workspaceId, session.workspaceRoot, session.mode, session.status, session.implementationRoute, session.leaseExpiresAt ?? null, session.revision, session.createdAt, session.updatedAt);
+  }
+  private assertWritePurpose(session: WorkSession, purpose: WorkspaceWritePurpose): WorkSession {
+    if (session.implementationRoute === "delegated" && purpose === "direct") {
+      throw new Error("This Task requires delegated implementation. Direct workspace writes are blocked; retry the Codex Worker or explicitly start a direct implementation session.");
+    }
+    return session;
   }
   private requireProductLine(id: string): ProductLine { const row = this.database.sqlite.prepare("select * from product_lines where id = ?").get(id) as Row | undefined; if (!row) throw new Error(`Unknown Product Line: ${id}`); return readProductLine(row); }
   private requireGoal(id: string): WorkflowGoalRecord { const row = this.database.sqlite.prepare("select * from workflow_goals where id = ?").get(id) as Row | undefined; if (!row) throw new Error(`Unknown Goal: ${id}`); return readGoal(row); }
@@ -513,6 +570,10 @@ export class WorkflowControlPlane {
 type Row = Record<string, unknown>;
 interface ScoredCandidate { score: number }
 interface TaskCandidate extends ScoredCandidate { task: WorkflowTask; productLineId: string; productLineName: string; outcome: string }
+const MATCH_STOP_TERMS = new Set([
+  "agent", "data", "deliver", "implementation", "implement", "loop", "milestone", "project", "system", "task", "tested", "workflow",
+  "开始", "功能", "工作", "继续", "里程", "任务", "实现", "数据", "系统", "项目", "直接",
+]);
 const isoNow = () => new Date().toISOString();
 const leaseExpiry = () => new Date(Date.now() + WRITER_LEASE_MS).toISOString();
 function normalizeSlug(value: string): string { const normalized = value.trim().toLowerCase(); const slug = normalized.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""); if (slug) return slug; if (!normalized) throw new Error("Product Line slug is required."); return `product-${createHash("sha256").update(normalized).digest("hex").slice(0, 10)}`; }
@@ -521,8 +582,8 @@ function readProductLine(r: Row): ProductLine { return { id: String(r.id), slug:
 function readGoal(r: Row): WorkflowGoalRecord { return { id: String(r.id), productLineId: String(r.product_line_id), ...json<WorkflowGoal>(r.payload_json), status: r.status as WorkflowGoal["status"], revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
 function readMilestone(r: Row): Milestone { return { id: String(r.id), productLineId: String(r.product_line_id), goalId: String(r.goal_id), title: String(r.title), outcome: String(r.outcome), acceptanceCriteria: json<string[]>(r.acceptance_json), status: r.status as MilestoneStatus, revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
 function readPlan(r: Row): WorkflowPlanRecord { return { id: String(r.id), milestoneId: String(r.milestone_id), ...json<WorkflowPlan>(r.payload_json), revision: Number(r.revision), updatedAt: String(r.updated_at) }; }
-function readTask(r: Row): WorkflowTask { return { id: String(r.id), planId: String(r.plan_id), title: String(r.title), scope: json<string[]>(r.scope_json), planStepIds: json<string[]>(r.plan_step_ids_json), status: r.status as TaskStatus, revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
-function readSession(r: Row): WorkSession { return { id: String(r.id), taskId: String(r.task_id), workspaceId: String(r.workspace_id), workspaceRoot: String(r.workspace_root), mode: r.mode as WorkSessionMode, status: r.status as WorkSessionStatus, leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : undefined, revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
+function readTask(r: Row): WorkflowTask { return { id: String(r.id), planId: String(r.plan_id), title: String(r.title), scope: json<string[]>(r.scope_json), planStepIds: json<string[]>(r.plan_step_ids_json), lineageStatus: (r.lineage_status as "legacy" | "verified" | undefined) ?? "legacy", status: r.status as TaskStatus, revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
+function readSession(r: Row): WorkSession { return { id: String(r.id), taskId: String(r.task_id), workspaceId: String(r.workspace_id), workspaceRoot: String(r.workspace_root), mode: r.mode as WorkSessionMode, status: r.status as WorkSessionStatus, implementationRoute: (r.implementation_route as ImplementationRoute | undefined) ?? "direct", leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : undefined, revision: Number(r.revision), createdAt: String(r.created_at), updatedAt: String(r.updated_at) }; }
 function readCheckpoint(r: Row): WorkflowCheckpoint { return { id: String(r.id), taskId: String(r.task_id), workSessionId: r.work_session_id ? String(r.work_session_id) : undefined, reason: String(r.reason), deterministic: json<Record<string, unknown>>(r.deterministic_json), summary: json<CheckpointSummary>(r.summary_json), createdAt: String(r.created_at) }; }
 function goalPayload(goal: WorkflowGoalRecord): WorkflowGoal { const { id: _id, productLineId: _productLineId, ...payload } = goal; return payload; }
 function planPayload(plan: WorkflowPlanRecord): WorkflowPlan { const { id: _id, milestoneId: _milestoneId, ...payload } = plan; return payload; }
@@ -535,7 +596,7 @@ function gitSnapshot(workspaceRoot: string): Record<string, unknown> {
 
 function selectUniqueCandidate<T extends ScoredCandidate>(candidates: T[]): T | undefined {
   const top = candidates[0];
-  if (!top || top.score <= 0) return undefined;
+  if (!top || top.score < 0.2) return undefined;
   const second = candidates[1];
   if (!second || top.score >= second.score + 0.08) return top;
   return undefined;
@@ -545,21 +606,27 @@ function matchScore(query: string, candidate: string): number {
   const queryTerms = textFeatures(query);
   const candidateTerms = textFeatures(candidate);
   if (queryTerms.size === 0 || candidateTerms.size === 0) return 0;
-  let common = 0;
-  for (const term of queryTerms) if (candidateTerms.has(term)) common += 1;
+  const common = Array.from(queryTerms).filter((term) => candidateTerms.has(term));
   const normalizedQuery = query.trim().toLowerCase();
   const normalizedCandidate = candidate.toLowerCase();
   const containment = normalizedQuery.length >= 3 && normalizedCandidate.includes(normalizedQuery) ? 0.5 : 0;
-  return common / Math.max(1, Math.min(queryTerms.size, candidateTerms.size)) + containment;
+  const strongTerm = common.some((term) =>
+    (/^[a-z0-9]/.test(term) && term.length >= 4) ||
+    (/^[\p{Script=Han}]+$/u.test(term) && term.length >= 3),
+  ) ? 0.25 : 0;
+  const hanBigramSupport = common.filter((term) => /^[\p{Script=Han}]{2}$/u.test(term)).length >= 2 ? 0.2 : 0;
+  return common.length / Math.max(1, queryTerms.size) + strongTerm + hanBigramSupport + containment;
 }
 
 function textFeatures(value: string): Set<string> {
   const normalized = value.toLowerCase();
-  const terms = new Set(normalized.match(/[a-z0-9][a-z0-9_-]{1,}|[\p{Script=Han}]/gu) ?? []);
+  const terms = new Set(normalized.match(/[a-z0-9][a-z0-9_-]{1,}/g) ?? []);
   const han = Array.from(normalized.matchAll(/[\p{Script=Han}]+/gu), (match) => match[0]);
   for (const sequence of han) {
+    if (sequence.length >= 3) terms.add(sequence);
     for (let index = 0; index < sequence.length - 1; index += 1) terms.add(sequence.slice(index, index + 2));
   }
+  for (const stopTerm of MATCH_STOP_TERMS) terms.delete(stopTerm);
   return terms;
 }
 

@@ -81,7 +81,7 @@ export function unifiedWorkspaceInstruction(
     `Direct tools: ${capabilities.directTools.join(", ")}.`,
     `Workflow tools: ${capabilities.workflowTools.join(", ")}.`,
     "Start from the user's result, relevant context, desired output, and the few boundaries that prevent real problems; do not impose a fixed workflow form.",
-    "After open_workspace, call prepare_work for non-trivial design or implementation. Automatically resume a unique match and show only a compact recovery card; ask only for ambiguity, a new Product Line, high-risk action, or long-term route change.",
+    "Pass the current request and intent to open_workspace; it automatically prepares the workflow before returning. Call prepare_work separately only when the request changes inside an already-open workspace. Automatically resume a unique match and show only a compact recovery card; ask only for ambiguity, a new Product Line, high-risk action, or long-term route change.",
     "Keep Product Line, Goal, Milestone, Plan, Task, Session IDs, and Skills internal unless the user asks or must make a decision.",
     "Use Skills silently only when the process materially affects safety or quality, or when the user explicitly names one.",
     "Checkpoint an active Writer after meaningful progress and hand it off before the final response when work remains, without asking the user to operate the lifecycle.",

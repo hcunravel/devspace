@@ -144,9 +144,22 @@ try {
     assert.ok(toolNames.includes(expected), `missing unified tool: ${expected}`);
   }
 
+  const openWorkspaceTool = toolList.tools.find((tool) => tool.name === "open_workspace");
+  assert.ok(openWorkspaceTool);
+  const requiredOpenFields = (openWorkspaceTool.inputSchema as { required?: string[] }).required ?? [];
+  assert.ok(requiredOpenFields.includes("request"));
+  assert.ok(requiredOpenFields.includes("intent"));
+
+  const missingPreparation = await callExpectError("open_workspace", { path: workspaceRoot });
+  assert.match(missingPreparation, /request|intent/i);
+
   const opened = await client.callTool({
     name: "open_workspace",
-    arguments: { path: workspaceRoot },
+    arguments: {
+      path: workspaceRoot,
+      request: "Inspect the workspace before discussing its architecture",
+      intent: "discuss",
+    },
   });
   assert.equal(opened.isError, undefined, resultText(opened));
   const openedStructured = opened.structuredContent as Record<string, unknown>;
@@ -155,6 +168,9 @@ try {
   assert.deepEqual(openedCapabilities.directTools, capabilities.directTools);
   assert.equal(openedCapabilities.delegation.explicitOnly, false);
   assert.equal(openedCapabilities.delegation.automatic, true);
+  const preparation = openedStructured.preparation as Record<string, unknown>;
+  assert.equal(preparation.outcome, "discussion");
+  assert.equal(openedStructured.recommendedAction, "continue_discussion");
   assert.doesNotMatch(resultText(opened), /Available skills|Execution modes/);
 
   const proposedWork = controlData(await client.callTool({
@@ -203,6 +219,42 @@ try {
   await client.callTool({
     name: "handoff_session",
     arguments: { workSessionId: String((resumed.session as Record<string, unknown>).id), remaining: ["future work"] },
+  });
+
+  const implementationOpen = await client.callTool({
+    name: "open_workspace",
+    arguments: {
+      path: workspaceRoot,
+      request: "继续上次的任务并开始实施",
+      intent: "implement",
+    },
+  });
+  assert.equal(implementationOpen.isError, undefined, resultText(implementationOpen));
+  const implementationStructured = implementationOpen.structuredContent as Record<string, unknown>;
+  assert.equal(
+    implementationStructured.recommendedAction,
+    "run_subagent_task",
+    resultText(implementationOpen),
+  );
+  assert.equal(
+    (implementationStructured.preparation as Record<string, unknown>).outcome,
+    "resumed",
+  );
+  assert.match(String(implementationStructured.workSessionId), /^wsn_/);
+  assert.match(resultText(implementationOpen), /Recommended action: run_subagent_task/);
+  const delegatedDirectWrite = await callExpectError("write", {
+    workspaceId: String(implementationStructured.workspaceId),
+    workSessionId: String(implementationStructured.workSessionId),
+    path: "delegated-direct-write.txt",
+    content: "blocked\n",
+  });
+  assert.match(delegatedDirectWrite, /requires delegated implementation/);
+  await client.callTool({
+    name: "handoff_session",
+    arguments: {
+      workSessionId: String(implementationStructured.workSessionId),
+      remaining: ["delegated implementation"],
+    },
   });
 
   const activatedPlan = await client.callTool({

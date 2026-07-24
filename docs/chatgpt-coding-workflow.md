@@ -10,9 +10,11 @@ verification, and show the user what changed.
 result in ordinary language; DevSpace keeps Goal, Plan, Task, Work Session,
 Checkpoint, agent routing, and Skill details behind that interaction.
 
-After `open_workspace`, call `prepare_work` for non-trivial design or
-implementation. It matches the request against unfinished work and returns one
-of four useful outcomes:
+Pass the current natural-language request and intent to `open_workspace`. It
+opens the directory and runs workflow preparation as one operation, matching
+unfinished work before the model inspects old Goals or broad project history.
+Call `prepare_work` separately only when the request changes inside an already
+open workspace. Preparation returns one of four useful outcomes:
 
 - resume the unique matching Task automatically
 - persist a design draft without acquiring a Writer lease
@@ -20,9 +22,16 @@ of four useful outcomes:
 - propose a new Product Line and wait for confirmation before creating it
 
 Discussion does not need a Task. Explicit implementation acquires the Task's
-Writer lease. Ask before a long-term route change, high-risk action, parallel
+Writer lease and recommends `run_subagent_task` as the default next action. Ask
+before a long-term route change, high-risk action, parallel
 worktree, broad authority, unusual quota use, or external side effect. Internal
 identifiers are diagnostic data, not normal user inputs or outputs.
+
+An implementation Writer records either a `delegated` or `direct` route.
+Delegated is the default. Direct edit/write tools fail closed for a delegated
+Writer even when its Codex Worker fails; changing to direct requires an explicit
+new preparation decision. A successful quota preflight is reused briefly by the
+matching Worker start so a second transient quota read cannot change the route.
 
 Read-only inspection agents may run automatically when useful. A writing agent
 must be bound to an authorized Task holding the Workspace Writer lease.
@@ -108,6 +117,11 @@ All workflow writes use transactional SQLite compare-and-swap updates. Writer
 leases last 30 minutes and renew on authorized writes. Existing workspace Goal
 and Plan rows are imported once into a `Legacy: <workspace>` Product Line and
 remain untouched as rollback evidence.
+
+Independent acceptance checkpoints a passing Task but does not complete it.
+The Task becomes completed and the Writer lease is released only after the
+accepted Git commit succeeds. Failed acceptance hands the Writer off with its
+blockers.
 
 ## Authoritative catalogs
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   assessCodexQuota,
+  CodexQuotaPreflightCache,
   estimateCodexTaskDemand,
   formatCodexQuotaAssessment,
 } from "./codex-quota.js";
@@ -79,3 +80,16 @@ const unavailable = assessCodexQuota({
   taskContent: "Small task.",
 });
 assert.equal(unavailable.verdict, "UNAVAILABLE");
+
+let preflightLoads = 0;
+const preflights = new CodexQuotaPreflightCache(1_000);
+const preflightInput = { workspaceId: "ws-1", taskContent: "Change src/parser.ts.", model: "gpt-5.6-luna", thinking: "low" };
+const loadReady = async () => {
+  preflightLoads += 1;
+  return ready;
+};
+assert.equal((await preflights.assess(preflightInput, loadReady, 100)).reused, false);
+assert.equal((await preflights.assess(preflightInput, loadReady, 500)).reused, true);
+assert.equal(preflightLoads, 1);
+assert.equal((await preflights.assess(preflightInput, loadReady, 1_101)).reused, false);
+assert.equal(preflightLoads, 2);

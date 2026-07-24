@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 
 export interface RateLimitWindow {
   usedPercent: number;
@@ -37,6 +38,42 @@ export interface CodexQuotaAssessment {
   demand: CodexTaskDemand;
   reasons: string[];
   error?: string;
+}
+
+export interface CodexQuotaPreflightInput {
+  workspaceId: string;
+  taskContent: string;
+  model?: string;
+  thinking?: string;
+}
+
+export class CodexQuotaPreflightCache {
+  private readonly entries = new Map<string, { assessment: CodexQuotaAssessment; expiresAt: number }>();
+
+  constructor(private readonly ttlMs = 2 * 60 * 1_000) {}
+
+  async assess(
+    input: CodexQuotaPreflightInput,
+    load: (input: Omit<CodexQuotaPreflightInput, "workspaceId">) => Promise<CodexQuotaAssessment> = checkCodexQuota,
+    now = Date.now(),
+  ): Promise<{ assessment: CodexQuotaAssessment; reused: boolean }> {
+    const key = quotaPreflightKey(input);
+    const cached = this.entries.get(key);
+    if (cached && cached.expiresAt > now) return { assessment: cached.assessment, reused: true };
+    if (cached) this.entries.delete(key);
+    const assessment = await load({ taskContent: input.taskContent, model: input.model, thinking: input.thinking });
+    this.entries.set(key, { assessment, expiresAt: now + this.ttlMs });
+    return { assessment, reused: false };
+  }
+}
+
+function quotaPreflightKey(input: CodexQuotaPreflightInput): string {
+  return createHash("sha256")
+    .update(input.workspaceId).update("\0")
+    .update(input.model ?? "").update("\0")
+    .update(input.thinking ?? "").update("\0")
+    .update(input.taskContent)
+    .digest("hex");
 }
 
 interface JsonRpcResponse {
