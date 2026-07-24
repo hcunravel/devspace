@@ -112,6 +112,7 @@ import {
 } from "./workflow-finalizer.js";
 import { WorkflowQuotaBudgetStore } from "./workflow-quota-budget-store.js";
 import { WorkflowRunStore } from "./workflow-run-store.js";
+import { buildWorkflowRecoveryCapsule } from "./workflow-recovery.js";
 import {
   classifyWorkflowError,
   formatStructuredWorkflowError,
@@ -450,7 +451,7 @@ function serverInstructions(config: ServerConfig): string {
     ? "A standing commit authorization is active: after a PASS acceptance report, commit exactly its accepted files without asking again. Never push."
     : "After PASS acceptance, preview the narrow commit and obtain explicit user confirmation before committing. Never push.";
 
-  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Every managed implementation must end through finish_task with concrete checks and evidence; it owns acceptance reporting, exact-file commit policy, and Task closure. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
+  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Every managed implementation must end through finish_task with concrete checks and evidence; it owns acceptance reporting, exact-file commit policy, and Task closure. After an interruption, stale chat, or workflow error, call get_recovery_capsule instead of broadly rescanning the workspace. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
 }
 
 function implementationRoutingDecision(
@@ -655,6 +656,7 @@ async function executeDelegatedWorkflow(input: {
   taskRelativePath: string;
   taskContent: string;
   workflowTaskId?: string;
+  workflowRunId?: string;
   quotaBudget?: CodexWorkflowBudgetAssessment;
   implementation: ScheduledLocalAgentRun;
   autoAccept: boolean;
@@ -667,6 +669,10 @@ async function executeDelegatedWorkflow(input: {
     schedulerKind: "in_process",
     schedulerHandle: input.bootId,
     schema: input.implementation.schema,
+  });
+  appendWorkflowRunEvent(input.config, input.workflowRunId, "implementation_finished", {
+    status: implementation.status,
+    error: Boolean(implementation.error),
   });
   if (implementation.status === "stopped") return;
   if (!input.autoAccept) return;
@@ -694,6 +700,11 @@ async function executeDelegatedWorkflow(input: {
     let acceptance: LocalAgentRecord;
     let acceptanceRecoveries: string[] = [];
     try {
+      appendWorkflowRunEvent(input.config, input.workflowRunId, "acceptance_started", {
+        model: acceptanceModel,
+        thinking: acceptanceThinking,
+        repairAttempt: repairAttempts,
+      });
       const recovered = await withAutomaticRecovery(() => runInlineAgent(
         input.runner,
         input.bootId,
@@ -714,6 +725,12 @@ async function executeDelegatedWorkflow(input: {
       ), {
         maxRetries: 1,
         onRetry(error, attempt) {
+          appendWorkflowRunEvent(input.config, input.workflowRunId, "auto_recovery", {
+            stage: "acceptance",
+            attempt,
+            code: error.code,
+            recoveryAction: error.recoveryAction,
+          });
           logEvent(input.config.logging, "warn", "workflow_auto_recovery", {
             stage: "acceptance",
             attempt,
@@ -735,6 +752,11 @@ async function executeDelegatedWorkflow(input: {
       acceptanceResponse += `\n\nAutomatic recovery: ${acceptanceRecoveries.join(", ")}`;
     }
     verdict = acceptance.error ? "FAIL" : parseAcceptanceVerdict(acceptanceResponse);
+    appendWorkflowRunEvent(input.config, input.workflowRunId, "acceptance_finished", {
+      verdict,
+      repairAttempt: repairAttempts,
+      error: Boolean(acceptance.error),
+    });
     if (verdict === "PASS" || repairAttempts >= input.maxRepairAttempts) break;
 
     const repairQuota = await checkCodexQuota({
@@ -749,6 +771,11 @@ async function executeDelegatedWorkflow(input: {
 
     repairAttempts += 1;
     try {
+      appendWorkflowRunEvent(input.config, input.workflowRunId, "repair_started", {
+        attempt: repairAttempts,
+        model: implementation.model,
+        thinking: implementation.thinking,
+      });
       implementation = await runInlineAgent(input.runner, input.bootId, {
         workspaceId: input.workspaceId,
         workspaceRoot: input.workspaceRoot,
@@ -760,6 +787,11 @@ async function executeDelegatedWorkflow(input: {
         ].join("\n\n"),
         executionPolicy: "workspace_write",
         purpose: "repair",
+      });
+      appendWorkflowRunEvent(input.config, input.workflowRunId, "repair_finished", {
+        attempt: repairAttempts,
+        status: implementation.status,
+        error: Boolean(implementation.error),
       });
     } catch (error) {
       acceptanceResponse = `Repair agent failed to start: ${errorMessage(error)}\nACCEPTANCE: FAIL`;
@@ -1396,6 +1428,75 @@ function registerWorkflowControlPlaneTools(
     inputSchema: { workSessionId: z.string() }, outputSchema, ...readMeta,
   }, async ({ workSessionId }) => controlResponse(withWorkflowControlPlane(config, (control) => control.getSessionContext(workSessionId))));
 
+  registerAppTool(server, TOOL_NAMES.workflow.showRunTimeline, {
+    title: "Show run timeline",
+    description:
+      "Show the concise, ordered execution timeline for a managed Workflow Run. Entries contain safe stage metadata and summaries, not prompts or file contents.",
+    inputSchema: {
+      workSessionId: z.string().describe("Workflow Writer Session whose Run timeline should be shown."),
+    },
+    outputSchema: resultOutputSchema({
+      runId: z.string().optional(),
+      runStatus: z.string().optional(),
+      timeline: z.array(z.object({
+        sequence: z.number().int().positive(),
+        at: z.string(),
+        kind: z.string(),
+        summary: z.string(),
+      })),
+    }),
+    ...readMeta,
+  }, async ({ workSessionId }) => {
+    const capsule = await buildWorkflowRecoveryCapsule({
+      stateDir: config.stateDir,
+      workSessionId,
+    });
+    const result = capsule.timeline.length > 0
+      ? capsule.timeline.map(
+          (entry) => `${entry.sequence}. ${entry.at} | ${entry.summary}`,
+        ).join("\n")
+      : "No Workflow Run timeline exists for this Session.";
+    return {
+      content: [textBlock(result)],
+      structuredContent: {
+        result,
+        runId: capsule.run?.id,
+        runStatus: capsule.run?.status,
+        timeline: capsule.timeline,
+      },
+    };
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.getRecoveryCapsule, {
+    title: "Get recovery capsule",
+    description:
+      "Build a deterministic recovery packet after a stale chat, interruption, or workflow failure. Returns lineage, Writer health, Run state, quota budget, attributed workspace changes, safe timeline, and one recommended next action.",
+    inputSchema: {
+      workSessionId: z.string().describe("Workflow Writer Session to recover."),
+    },
+    outputSchema: resultOutputSchema({
+      capsule: z.unknown(),
+    }),
+    ...readMeta,
+  }, async ({ workSessionId }) => {
+    const capsule = await buildWorkflowRecoveryCapsule({
+      stateDir: config.stateDir,
+      workSessionId,
+    });
+    const result = [
+      `Task: ${capsule.task.title} (${capsule.task.status})`,
+      `Session: ${capsule.session.status}, writerLeaseLive=${capsule.session.writerLeaseLive}`,
+      capsule.run ? `Run: ${capsule.run.id} (${capsule.run.status})` : "Run: none",
+      capsule.quota ? `Quota: ${capsule.quota.verdict}, ${capsule.quota.fullReserve}` : "Quota: none",
+      `Attributed files: ${capsule.workspace.changedFiles.join(", ") || "none"}`,
+      `Next: ${capsule.nextAction.action} - ${capsule.nextAction.reason}`,
+    ].join("\n");
+    return {
+      content: [textBlock(result)],
+      structuredContent: { result, capsule },
+    };
+  });
+
   registerAppTool(server, TOOL_NAMES.workflow.finishTask, {
     title: "Finish task",
     description:
@@ -1507,6 +1608,27 @@ async function ensureRunForPreparation(
   const session = preparation.context?.session;
   if (!session || session.mode !== "writer" || session.status !== "active") return;
   await ensureWorkflowRun({ stateDir: config.stateDir, session });
+}
+
+function appendWorkflowRunEvent(
+  config: ServerConfig,
+  runId: string | undefined,
+  kind: string,
+  payload: unknown,
+): void {
+  if (!runId) return;
+  const runs = new WorkflowRunStore(config.stateDir);
+  try {
+    runs.appendEvent(runId, kind, payload);
+  } catch (error) {
+    logEvent(config.logging, "warn", "workflow_run_event_failed", {
+      runId,
+      kind,
+      error: errorMessage(error),
+    });
+  } finally {
+    runs.close();
+  }
 }
 
 function requireWorkspace(workspaces: WorkspaceRegistry, workspaceId: string | undefined) {
@@ -2870,6 +2992,7 @@ export function createMcpServer(
       let quotaAssessment: CodexWorkflowBudgetAssessment | undefined;
       let quotaReused = false;
       let workflowTaskId: string | undefined;
+      let workflowRunId: string | undefined;
       try {
         const existing = store.get(agent);
         let target: ReturnType<typeof resolveLocalAgentTarget>;
@@ -2957,6 +3080,7 @@ export function createMcpServer(
           session: context.session,
           actualRoute: effectivePolicy === "read_only" ? undefined : "delegated",
         });
+        workflowRunId = run.id;
         if (quotaAssessment) {
           const budgets = new WorkflowQuotaBudgetStore(config.stateDir);
           try {
@@ -2990,6 +3114,12 @@ export function createMcpServer(
       }, {
         kind: "in_process",
         schedule(run) {
+          appendWorkflowRunEvent(config, workflowRunId, "agent_scheduled", {
+            agentId: run.agentId,
+            model: effectiveModel,
+            thinking: effectiveThinking,
+            executionPolicy: effectivePolicy,
+          });
           queueMicrotask(() => {
             void executeDelegatedWorkflow({
               config,
@@ -3001,6 +3131,7 @@ export function createMcpServer(
               taskRelativePath: resolvedTask.relativePath,
               taskContent: resolvedTask.content,
               workflowTaskId,
+              workflowRunId,
               quotaBudget: quotaAssessment,
               implementation: run,
               autoAccept,

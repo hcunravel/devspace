@@ -19,6 +19,7 @@ export const TOOL_NAMES = {
     listGoals: "list_goals", createMilestone: "create_milestone", listMilestones: "list_milestones", activateMilestone: "activate_milestone",
     createTask: "create_task", listTasks: "list_tasks", updateTask: "update_task",
     startWorkSession: "start_work_session", resumeTask: "resume_task", showWorkSession: "show_work_session",
+    showRunTimeline: "show_run_timeline", getRecoveryCapsule: "get_recovery_capsule",
     checkpointSession: "checkpoint_session", handoffSession: "handoff_session", closeWorkSession: "close_work_session",
   },
   delegation: {
@@ -37,6 +38,7 @@ const always = () => true;
 const compactWorkflowTools = new Set<string>([
   TOOL_NAMES.workflow.prepareWork,
   TOOL_NAMES.workflow.finishTask,
+  TOOL_NAMES.workflow.getRecoveryCapsule,
   TOOL_NAMES.workflow.runSkill,
   TOOL_NAMES.workflow.getPlan,
   TOOL_NAMES.workflow.getGoal,

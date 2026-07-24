@@ -143,6 +143,8 @@ try {
     "update_plan",
     "prepare_work",
     "finish_task",
+    "get_recovery_capsule",
+    "show_run_timeline",
     "create_codex_task",
     "create_acceptance_report",
     "commit_accepted_task",
@@ -261,6 +263,23 @@ try {
   );
   assert.match(String(implementationStructured.workSessionId), /^wsn_/);
   assert.match(resultText(implementationOpen), /Recommended action: run_subagent_task/);
+  const recoveryCapsule = await client.callTool({
+    name: "get_recovery_capsule",
+    arguments: { workSessionId: String(implementationStructured.workSessionId) },
+  });
+  assert.equal(recoveryCapsule.isError, undefined, resultText(recoveryCapsule));
+  const capsule = (recoveryCapsule.structuredContent as Record<string, unknown>).capsule as Record<string, unknown>;
+  assert.equal((capsule.task as Record<string, unknown>).status, "active");
+  assert.equal(
+    ((capsule.timeline as Array<Record<string, unknown>>)[0]?.kind),
+    "run_started",
+  );
+  const runTimeline = await client.callTool({
+    name: "show_run_timeline",
+    arguments: { workSessionId: String(implementationStructured.workSessionId) },
+  });
+  assert.equal(runTimeline.isError, undefined, resultText(runTimeline));
+  assert.match(resultText(runTimeline), /Run started/);
   const delegatedDirectWrite = await callExpectError("write", {
     workspaceId: String(implementationStructured.workspaceId),
     workSessionId: String(implementationStructured.workSessionId),
