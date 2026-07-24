@@ -40,6 +40,51 @@ export interface CodexQuotaAssessment {
   error?: string;
 }
 
+export type CodexAcceptanceRisk = "low" | "medium" | "high";
+
+export interface CodexAcceptanceRoute {
+  risk: CodexAcceptanceRisk;
+  model: string;
+  thinking: string;
+  minimumModel: string;
+  minimumThinking: string;
+  reasons: string[];
+}
+
+export interface CodexWorkflowBudget {
+  implementation: {
+    model?: string;
+    thinking?: string;
+    demand: CodexTaskDemand;
+  };
+  acceptance: {
+    risk: CodexAcceptanceRisk;
+    model: string;
+    thinking: string;
+    demand: CodexTaskDemand;
+    reasons: string[];
+  };
+  repairReserve: {
+    primaryPercent: number;
+    secondaryPercent: number;
+    basis: string;
+  };
+  totalRequiredPrimaryRemainingPercent: number;
+  totalRequiredSecondaryRemainingPercent: number;
+}
+
+export interface CodexWorkflowBudgetAssessment {
+  verdict: "READY" | "CAUTION" | "BLOCKED" | "UNAVAILABLE";
+  source: "codex-app-server" | "unavailable";
+  primaryRemainingPercent?: number;
+  primaryResetsAt?: number | null;
+  secondaryRemainingPercent?: number;
+  secondaryResetsAt?: number | null;
+  budget: CodexWorkflowBudget;
+  reasons: string[];
+  error?: string;
+}
+
 export interface CodexQuotaPreflightInput {
   workspaceId: string;
   taskContent: string;
@@ -62,6 +107,37 @@ export class CodexQuotaPreflightCache {
     if (cached && cached.expiresAt > now) return { assessment: cached.assessment, reused: true };
     if (cached) this.entries.delete(key);
     const assessment = await load({ taskContent: input.taskContent, model: input.model, thinking: input.thinking });
+    this.entries.set(key, { assessment, expiresAt: now + this.ttlMs });
+    return { assessment, reused: false };
+  }
+}
+
+export class CodexWorkflowBudgetPreflightCache {
+  private readonly entries = new Map<string, {
+    assessment: CodexWorkflowBudgetAssessment;
+    expiresAt: number;
+  }>();
+
+  constructor(private readonly ttlMs = 2 * 60 * 1_000) {}
+
+  async assess(
+    input: CodexQuotaPreflightInput,
+    load: (
+      input: Omit<CodexQuotaPreflightInput, "workspaceId">,
+    ) => Promise<CodexWorkflowBudgetAssessment> = checkCodexWorkflowBudget,
+    now = Date.now(),
+  ): Promise<{ assessment: CodexWorkflowBudgetAssessment; reused: boolean }> {
+    const key = quotaPreflightKey(input);
+    const cached = this.entries.get(key);
+    if (cached && cached.expiresAt > now) {
+      return { assessment: cached.assessment, reused: true };
+    }
+    if (cached) this.entries.delete(key);
+    const assessment = await load({
+      taskContent: input.taskContent,
+      model: input.model,
+      thinking: input.thinking,
+    });
     this.entries.set(key, { assessment, expiresAt: now + this.ttlMs });
     return { assessment, reused: false };
   }
@@ -214,6 +290,219 @@ export function estimateCodexTaskDemand(input: {
   };
 }
 
+export function routeCodexAcceptance(input: {
+  taskContent: string;
+  primaryRemainingPercent?: number;
+}): CodexAcceptanceRoute {
+  const text = input.taskContent.toLowerCase();
+  const taskDemand = estimateCodexTaskDemand({ taskContent: input.taskContent });
+  const highRisk = /(security|oauth|auth|permission|database|migration|runtime|cron|commit|workflow engine|trading|risk|account|安全|认证|权限|数据库|迁移|运行时|定时|提交|工作流核心|交易|风控|账户)/i.test(text);
+  const mediumRisk = taskDemand.size !== "small" ||
+    /(multi-file|cross-module|integration|多文件|跨模块|集成)/i.test(text);
+  const risk: CodexAcceptanceRisk = highRisk ? "high" : mediumRisk ? "medium" : "low";
+  const standard = risk === "high"
+    ? { model: "gpt-5.6-terra", thinking: "high" }
+    : risk === "medium"
+      ? { model: "gpt-5.6-luna", thinking: "high" }
+      : { model: "gpt-5.6-luna", thinking: "medium" };
+  const minimum = risk === "high"
+    ? { model: "gpt-5.6-terra", thinking: "medium" }
+    : risk === "medium"
+      ? { model: "gpt-5.6-luna", thinking: "medium" }
+      : { model: "gpt-5.6-luna", thinking: "low" };
+  const quotaTight = input.primaryRemainingPercent !== undefined &&
+    input.primaryRemainingPercent < (risk === "high" ? 45 : risk === "medium" ? 35 : 25);
+  return {
+    risk,
+    model: quotaTight ? minimum.model : standard.model,
+    thinking: quotaTight ? minimum.thinking : standard.thinking,
+    minimumModel: minimum.model,
+    minimumThinking: minimum.thinking,
+    reasons: [
+      `${risk} acceptance risk from task scope and protected-domain markers.`,
+      quotaTight
+        ? "Five-hour quota is tight, so acceptance uses the risk-allowed minimum profile."
+        : "Acceptance uses the standard profile for this risk tier.",
+    ],
+  };
+}
+
+export function planCodexWorkflowBudget(input: {
+  taskContent: string;
+  model?: string;
+  thinking?: string;
+  primaryRemainingPercent?: number;
+}): CodexWorkflowBudget {
+  const implementationDemand = estimateCodexTaskDemand(input);
+  let acceptanceRoute = routeCodexAcceptance(input);
+  let acceptanceDemand = estimateCodexTaskDemand({
+    taskContent: acceptanceDemandText(input.taskContent),
+    model: acceptanceRoute.model,
+    thinking: acceptanceRoute.thinking,
+  });
+  const repairPrimary = Math.min(
+    12,
+    Math.max(3, Math.ceil(implementationDemand.requiredPrimaryRemainingPercent * 0.25)),
+  );
+  const repairSecondary = Math.min(
+    6,
+    Math.max(2, Math.ceil(implementationDemand.requiredSecondaryRemainingPercent * 0.25)),
+  );
+  const projectedPrimary =
+    implementationDemand.requiredPrimaryRemainingPercent +
+    acceptanceDemand.requiredPrimaryRemainingPercent +
+    repairPrimary;
+  if (
+    input.primaryRemainingPercent !== undefined &&
+    projectedPrimary > input.primaryRemainingPercent &&
+    (
+      acceptanceRoute.model !== acceptanceRoute.minimumModel ||
+      acceptanceRoute.thinking !== acceptanceRoute.minimumThinking
+    )
+  ) {
+    acceptanceRoute = {
+      ...acceptanceRoute,
+      model: acceptanceRoute.minimumModel,
+      thinking: acceptanceRoute.minimumThinking,
+      reasons: [
+        ...acceptanceRoute.reasons,
+        "The standard acceptance profile would exceed the full-workflow reserve, so routing used the risk-allowed minimum.",
+      ],
+    };
+    acceptanceDemand = estimateCodexTaskDemand({
+      taskContent: acceptanceDemandText(input.taskContent),
+      model: acceptanceRoute.model,
+      thinking: acceptanceRoute.thinking,
+    });
+  }
+  return {
+    implementation: {
+      model: input.model,
+      thinking: input.thinking,
+      demand: implementationDemand,
+    },
+    acceptance: {
+      risk: acceptanceRoute.risk,
+      model: acceptanceRoute.model,
+      thinking: acceptanceRoute.thinking,
+      demand: acceptanceDemand,
+      reasons: acceptanceRoute.reasons,
+    },
+    repairReserve: {
+      primaryPercent: repairPrimary,
+      secondaryPercent: repairSecondary,
+      basis: "Reserves 25% of implementation demand, capped for one bounded repair attempt.",
+    },
+    totalRequiredPrimaryRemainingPercent:
+      implementationDemand.requiredPrimaryRemainingPercent +
+      acceptanceDemand.requiredPrimaryRemainingPercent +
+      repairPrimary,
+    totalRequiredSecondaryRemainingPercent:
+      implementationDemand.requiredSecondaryRemainingPercent +
+      acceptanceDemand.requiredSecondaryRemainingPercent +
+      repairSecondary,
+  };
+}
+
+export function assessCodexWorkflowBudget(input: {
+  snapshot: CodexRateLimitSnapshot;
+  taskContent: string;
+  model?: string;
+  thinking?: string;
+}): CodexWorkflowBudgetAssessment {
+  const windows = classifyRateLimitWindows(input.snapshot);
+  const primaryRemaining = windows.fiveHour
+    ? clampPercent(100 - windows.fiveHour.usedPercent)
+    : undefined;
+  const secondaryRemaining = windows.weekly
+    ? clampPercent(100 - windows.weekly.usedPercent)
+    : undefined;
+  const budget = planCodexWorkflowBudget({
+    ...input,
+    primaryRemainingPercent: primaryRemaining,
+  });
+  if (!windows.fiveHour && !windows.weekly) {
+    return {
+      verdict: "UNAVAILABLE",
+      source: "unavailable",
+      budget,
+      reasons: ["Codex did not return a usable rate-limit window."],
+    };
+  }
+
+  const reasons: string[] = [];
+  let verdict: CodexWorkflowBudgetAssessment["verdict"] = "READY";
+  if (input.snapshot.rateLimitReachedType) {
+    verdict = "BLOCKED";
+    reasons.push(`Codex reports a reached rate limit: ${input.snapshot.rateLimitReachedType}.`);
+  }
+  if (
+    primaryRemaining !== undefined &&
+    primaryRemaining < budget.totalRequiredPrimaryRemainingPercent
+  ) {
+    verdict = "BLOCKED";
+    reasons.push(
+      `Five-hour quota has ${primaryRemaining}% remaining; the full workflow reserves ${budget.totalRequiredPrimaryRemainingPercent}%.`,
+    );
+  }
+  if (
+    secondaryRemaining !== undefined &&
+    secondaryRemaining < budget.totalRequiredSecondaryRemainingPercent
+  ) {
+    verdict = "BLOCKED";
+    reasons.push(
+      `Weekly quota has ${secondaryRemaining}% remaining; the full workflow reserves ${budget.totalRequiredSecondaryRemainingPercent}%.`,
+    );
+  }
+  if (verdict === "READY" && (
+    (
+      primaryRemaining !== undefined &&
+      primaryRemaining < budget.totalRequiredPrimaryRemainingPercent + 10
+    ) ||
+    (
+      secondaryRemaining !== undefined &&
+      secondaryRemaining < budget.totalRequiredSecondaryRemainingPercent + 10
+    )
+  )) {
+    verdict = "CAUTION";
+    reasons.push("The full workflow fits but leaves less than a 10% safety margin.");
+  }
+  if (verdict === "READY") {
+    reasons.push("Implementation, independent acceptance, and one bounded repair all fit inside the conservative reserve.");
+  }
+  reasons.push(...budget.acceptance.reasons);
+  return {
+    verdict,
+    source: "codex-app-server",
+    primaryRemainingPercent: primaryRemaining,
+    primaryResetsAt: windows.fiveHour?.resetsAt,
+    secondaryRemainingPercent: secondaryRemaining,
+    secondaryResetsAt: windows.weekly?.resetsAt,
+    budget,
+    reasons,
+  };
+}
+
+export async function checkCodexWorkflowBudget(input: {
+  taskContent: string;
+  model?: string;
+  thinking?: string;
+  command?: string;
+}): Promise<CodexWorkflowBudgetAssessment> {
+  try {
+    const snapshot = await readCodexRateLimits({ command: input.command });
+    return assessCodexWorkflowBudget({ ...input, snapshot });
+  } catch (error) {
+    return {
+      verdict: "UNAVAILABLE",
+      source: "unavailable",
+      budget: planCodexWorkflowBudget(input),
+      reasons: ["Live Codex quota could not be read."],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 export function assessCodexQuota(input: {
   snapshot: CodexRateLimitSnapshot;
   taskContent: string;
@@ -351,6 +640,36 @@ export function formatCodexQuotaAssessment(assessment: CodexQuotaAssessment): st
   lines.push("Reasons:", ...assessment.reasons.map((reason) => `- ${reason}`));
   if (assessment.error) lines.push(`Error: ${assessment.error}`);
   return lines.join("\n");
+}
+
+export function formatCodexWorkflowBudget(
+  assessment: CodexWorkflowBudgetAssessment,
+): string {
+  const budget = assessment.budget;
+  const lines = [
+    `Workflow quota budget: ${assessment.verdict}`,
+    `Implementation: ${budget.implementation.model ?? "default"} thinking=${budget.implementation.thinking ?? "default"}`,
+    `Acceptance: ${budget.acceptance.model} thinking=${budget.acceptance.thinking} risk=${budget.acceptance.risk}`,
+    `Full reserve: ${budget.totalRequiredPrimaryRemainingPercent}% five-hour / ${budget.totalRequiredSecondaryRemainingPercent}% weekly`,
+    `Repair reserve: ${budget.repairReserve.primaryPercent}% five-hour / ${budget.repairReserve.secondaryPercent}% weekly`,
+  ];
+  if (assessment.primaryRemainingPercent !== undefined) {
+    lines.push(`Five-hour remaining: ${assessment.primaryRemainingPercent}%${formatReset(assessment.primaryResetsAt)}`);
+  }
+  if (assessment.secondaryRemainingPercent !== undefined) {
+    lines.push(`Weekly remaining: ${assessment.secondaryRemainingPercent}%${formatReset(assessment.secondaryResetsAt)}`);
+  }
+  lines.push("Reasons:", ...assessment.reasons.map((reason) => `- ${reason}`));
+  if (assessment.error) lines.push(`Error: ${assessment.error}`);
+  return lines.join("\n");
+}
+
+function acceptanceDemandText(taskContent: string): string {
+  const paths = taskContent.match(/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9_-]+/g) ?? [];
+  return [
+    "Independently inspect and verify the completed task.",
+    ...Array.from(new Set(paths)).slice(0, 8),
+  ].join("\n");
 }
 
 function clampPercent(value: number): number {

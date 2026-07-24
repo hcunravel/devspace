@@ -57,6 +57,11 @@ const migrations: Migration[] = [
     name: "workflow-run-ledger",
     up: migrateWorkflowRunLedger,
   },
+  {
+    version: 11,
+    name: "workflow-task-quota-budget",
+    up: migrateWorkflowTaskQuotaBudget,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -269,6 +274,21 @@ function migrateWorkflowRunLedger(sqlite: Database.Database): void {
     );
     create index if not exists workflow_run_events_run_idx
       on workflow_run_events(run_id, sequence);
+  `);
+}
+
+function migrateWorkflowTaskQuotaBudget(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workflow_task_quota_budgets (
+      task_id text primary key references workflow_tasks(id) on delete cascade,
+      work_session_id text references workflow_work_sessions(id) on delete set null,
+      status text not null check(status in ('ready', 'caution', 'blocked', 'unavailable', 'completed', 'failed')),
+      assessment_json text not null,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists workflow_task_quota_budgets_session_idx
+      on workflow_task_quota_budgets(work_session_id, updated_at desc);
   `);
 }
 

@@ -51,6 +51,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 8, name: "local-agent-workflow-lineage" },
       { version: 9, name: "workflow-implementation-route" },
       { version: 10, name: "workflow-run-ledger" },
+      { version: 11, name: "workflow-task-quota-budget" },
     ]);
   } finally {
     database.close();

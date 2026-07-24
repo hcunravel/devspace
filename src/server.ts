@@ -110,15 +110,18 @@ import {
   ensureWorkflowRun,
   finishWorkflowTask,
 } from "./workflow-finalizer.js";
+import { WorkflowQuotaBudgetStore } from "./workflow-quota-budget-store.js";
+import { WorkflowRunStore } from "./workflow-run-store.js";
 import {
   buildSubagentTaskPrompt,
   resolveSubagentTask,
 } from "./subagent-workflow.js";
 import {
   checkCodexQuota,
-  CodexQuotaPreflightCache,
+  CodexWorkflowBudgetPreflightCache,
+  formatCodexWorkflowBudget,
   formatCodexQuotaAssessment,
-  type CodexQuotaAssessment,
+  type CodexWorkflowBudgetAssessment,
 } from "./codex-quota.js";
 import { commitAcceptedTask } from "./accepted-commit.js";
 import { collectRuntimeDiagnostics } from "./runtime-diagnostics.js";
@@ -618,6 +621,8 @@ async function executeDelegatedWorkflow(input: {
   workSessionId?: string;
   taskRelativePath: string;
   taskContent: string;
+  workflowTaskId?: string;
+  quotaBudget?: CodexWorkflowBudgetAssessment;
   implementation: ScheduledLocalAgentRun;
   autoAccept: boolean;
   maxRepairAttempts: number;
@@ -640,12 +645,14 @@ async function executeDelegatedWorkflow(input: {
   let repairAttempts = 0;
 
   while (!implementation.error) {
+    const acceptanceModel = input.quotaBudget?.budget.acceptance.model ?? "gpt-5.6-terra";
+    const acceptanceThinking = input.quotaBudget?.budget.acceptance.thinking ?? "high";
     const quota = await checkCodexQuota({
-      taskContent: `${input.taskContent}\nIndependent acceptance pass`,
-      model: "gpt-5.6-terra",
-      thinking: "high",
+      taskContent: `Independent acceptance pass for ${input.taskRelativePath}`,
+      model: acceptanceModel,
+      thinking: acceptanceThinking,
     });
-    if (quota.verdict !== "READY") {
+    if (quota.verdict === "BLOCKED" || quota.verdict === "UNAVAILABLE") {
       acceptanceResponse = `${formatCodexQuotaAssessment(quota)}\nAcceptance agent was not started.\nACCEPTANCE: FAIL`;
       verdict = "FAIL";
       break;
@@ -661,6 +668,8 @@ async function executeDelegatedWorkflow(input: {
           taskRelativePath: input.taskRelativePath,
           implementationResponse: implementation.latestResponse,
         }),
+        model: acceptanceModel,
+        thinking: acceptanceThinking,
         executionPolicy: "read_only",
         parentAgentId: input.implementation.agentId,
         purpose: "acceptance",
@@ -679,7 +688,7 @@ async function executeDelegatedWorkflow(input: {
       model: implementation.model,
       thinking: implementation.thinking,
     });
-    if (repairQuota.verdict !== "READY") {
+    if (repairQuota.verdict === "BLOCKED" || repairQuota.verdict === "UNAVAILABLE") {
       acceptanceResponse += `\n\nRepair was not started.\n${formatCodexQuotaAssessment(repairQuota)}`;
       break;
     }
@@ -768,6 +777,22 @@ async function executeDelegatedWorkflow(input: {
     }
   } finally {
     store.close();
+  }
+  if (input.workflowTaskId && input.quotaBudget) {
+    const budgets = new WorkflowQuotaBudgetStore(input.config.stateDir);
+    try {
+      budgets.setStatus(
+        input.workflowTaskId,
+        finished?.taskCompleted ? "completed" : "failed",
+      );
+    } catch (error) {
+      logEvent(input.config.logging, "warn", "workflow_quota_budget_status_failed", {
+        taskId: input.workflowTaskId,
+        error: errorMessage(error),
+      });
+    } finally {
+      budgets.close();
+    }
   }
 }
 
@@ -1474,7 +1499,7 @@ export function createMcpServer(
   const runtime = localAgentRuntime ?? initializeLocalAgentRuntime(config);
   const localAgentBootId = runtime.bootId;
   const localAgentRunner = runtime.runner;
-  const quotaPreflights = new CodexQuotaPreflightCache();
+  const quotaPreflights = new CodexWorkflowBudgetPreflightCache();
   const server = new McpServer(
     {
       name: "devspace",
@@ -2623,7 +2648,7 @@ export function createMcpServer(
     {
       title: "Check Codex quota",
       description:
-        "Read live Codex five-hour and weekly quota, estimate the selected task's demand from its task file and routing, and return READY, CAUTION, BLOCKED, or UNAVAILABLE. Call before starting a Codex subagent.",
+        "Read live Codex five-hour and weekly quota, reserve the selected task's full implementation + risk-routed independent acceptance + one bounded repair budget, and return READY, CAUTION, BLOCKED, or UNAVAILABLE. Call before starting a Codex subagent.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
         task: z.string().default("latest").describe("Codex task path/filename under reports/devspace-workflow/codex-task, or latest."),
@@ -2652,7 +2677,7 @@ export function createMcpServer(
       const assessment = preflight.assessment;
       const result = [
         `Task: ${resolvedTask.relativePath}`,
-        formatCodexQuotaAssessment(assessment),
+        formatCodexWorkflowBudget(assessment),
       ].join("\n");
       logToolCall(config, {
         tool: "check_codex_quota",
@@ -2741,7 +2766,7 @@ export function createMcpServer(
     {
       title: "Run subagent task",
       description:
-        "Start a local subagent, usually codex-worker, on a Codex task file using natural-language inputs. Defaults to the latest reports/devspace-workflow/codex-task/*.md and auto-applies that task's recommended model/effort unless overridden. Codex runs receive a live quota preflight and do not start on CAUTION, BLOCKED, or unavailable results without explicit allowQuotaRisk approval.",
+        "Start a local subagent, usually codex-worker, on a Codex task file using natural-language inputs. Defaults to the latest reports/devspace-workflow/codex-task/*.md and auto-applies that task's recommended model/effort unless overridden. Codex runs persist a full-workflow quota budget covering implementation, risk-routed independent acceptance, and one bounded repair; they do not start on CAUTION, BLOCKED, or unavailable results without explicit allowQuotaRisk approval.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
         workSessionId: z.string().optional().describe("Required for write-capable delegation when a workflow Writer owns this Workspace."),
@@ -2788,8 +2813,9 @@ export function createMcpServer(
       let effectiveModel: string | undefined;
       let effectiveThinking: string | undefined;
       let effectivePolicy: LocalAgentExecutionPolicy;
-      let quotaAssessment: CodexQuotaAssessment | undefined;
+      let quotaAssessment: CodexWorkflowBudgetAssessment | undefined;
       let quotaReused = false;
+      let workflowTaskId: string | undefined;
       try {
         const existing = store.get(agent);
         let target: ReturnType<typeof resolveLocalAgentTarget>;
@@ -2832,7 +2858,7 @@ export function createMcpServer(
           quotaReused = preflight.reused;
           if (quotaAssessment.verdict !== "READY" && !allowQuotaRisk) {
             throw new Error([
-              formatCodexQuotaAssessment(quotaAssessment),
+              formatCodexWorkflowBudget(quotaAssessment),
               "Codex worker was not started.",
               "Ask the user to wait for reset, lower model/thinking, split the task, or explicitly approve allowQuotaRisk=true.",
             ].join("\n"));
@@ -2856,11 +2882,30 @@ export function createMcpServer(
           config,
           (control) => control.getSessionContext(workSessionId),
         );
-        await ensureWorkflowRun({
+        workflowTaskId = context.task.id;
+        const run = await ensureWorkflowRun({
           stateDir: config.stateDir,
           session: context.session,
           actualRoute: effectivePolicy === "read_only" ? undefined : "delegated",
         });
+        if (quotaAssessment) {
+          const budgets = new WorkflowQuotaBudgetStore(config.stateDir);
+          try {
+            budgets.put({
+              taskId: context.task.id,
+              workSessionId,
+              assessment: quotaAssessment,
+            });
+          } finally {
+            budgets.close();
+          }
+          const runs = new WorkflowRunStore(config.stateDir);
+          try {
+            runs.appendEvent(run.id, "quota_budget_assessed", quotaAssessment);
+          } finally {
+            runs.close();
+          }
+        }
       }
 
       const record = await localAgentRunner.start({
@@ -2886,6 +2931,8 @@ export function createMcpServer(
               workSessionId,
               taskRelativePath: resolvedTask.relativePath,
               taskContent: resolvedTask.content,
+              workflowTaskId,
+              quotaBudget: quotaAssessment,
               implementation: run,
               autoAccept,
               maxRepairAttempts,

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import {
   assessCodexQuota,
+  assessCodexWorkflowBudget,
   CodexQuotaPreflightCache,
+  CodexWorkflowBudgetPreflightCache,
   estimateCodexTaskDemand,
   formatCodexQuotaAssessment,
+  formatCodexWorkflowBudget,
+  routeCodexAcceptance,
 } from "./codex-quota.js";
 
 const small = estimateCodexTaskDemand({
@@ -93,3 +97,73 @@ assert.equal((await preflights.assess(preflightInput, loadReady, 500)).reused, t
 assert.equal(preflightLoads, 1);
 assert.equal((await preflights.assess(preflightInput, loadReady, 1_101)).reused, false);
 assert.equal(preflightLoads, 2);
+
+const lowRiskAcceptance = routeCodexAcceptance({
+  taskContent: "Update one documentation paragraph.",
+  primaryRemainingPercent: 80,
+});
+assert.equal(lowRiskAcceptance.risk, "low");
+assert.equal(lowRiskAcceptance.model, "gpt-5.6-luna");
+assert.equal(lowRiskAcceptance.thinking, "medium");
+
+const highRiskAcceptance = routeCodexAcceptance({
+  taskContent: "Change OAuth database migration and commit finalization.",
+  primaryRemainingPercent: 80,
+});
+assert.equal(highRiskAcceptance.risk, "high");
+assert.equal(highRiskAcceptance.model, "gpt-5.6-terra");
+assert.equal(highRiskAcceptance.thinking, "high");
+
+const workflowReady = assessCodexWorkflowBudget({
+  snapshot: {
+    primary: { usedPercent: 5, windowDurationMins: 300 },
+    secondary: { usedPercent: 5, windowDurationMins: 10_080 },
+  },
+  taskContent: "Update one documentation paragraph.",
+  model: "gpt-5.6-luna",
+  thinking: "low",
+});
+assert.equal(workflowReady.verdict, "READY");
+assert.equal(workflowReady.budget.acceptance.risk, "low");
+assert.equal(workflowReady.budget.totalRequiredPrimaryRemainingPercent, 31);
+assert.match(formatCodexWorkflowBudget(workflowReady), /Full reserve: 31% five-hour/);
+
+const workflowFitsAfterRoutingDown = assessCodexWorkflowBudget({
+  snapshot: {
+    primary: { usedPercent: 70, windowDurationMins: 300 },
+    secondary: { usedPercent: 20, windowDurationMins: 10_080 },
+  },
+  taskContent: "Update one documentation paragraph.",
+  model: "gpt-5.6-luna",
+  thinking: "low",
+});
+assert.equal(workflowFitsAfterRoutingDown.budget.acceptance.thinking, "low");
+assert.equal(workflowFitsAfterRoutingDown.budget.totalRequiredPrimaryRemainingPercent, 27);
+assert.equal(workflowFitsAfterRoutingDown.verdict, "CAUTION");
+
+const workflowBlocked = assessCodexWorkflowBudget({
+  snapshot: {
+    primary: { usedPercent: 80, windowDurationMins: 300 },
+    secondary: { usedPercent: 20, windowDurationMins: 10_080 },
+  },
+  taskContent: "Update one documentation paragraph.",
+  model: "gpt-5.6-luna",
+  thinking: "low",
+});
+assert.equal(workflowBlocked.verdict, "BLOCKED");
+
+let workflowBudgetLoads = 0;
+const workflowPreflights = new CodexWorkflowBudgetPreflightCache(1_000);
+const workflowInput = {
+  workspaceId: "ws-budget",
+  taskContent: "Update one documentation paragraph.",
+  model: "gpt-5.6-luna",
+  thinking: "low",
+};
+const loadWorkflowReady = async () => {
+  workflowBudgetLoads += 1;
+  return workflowReady;
+};
+assert.equal((await workflowPreflights.assess(workflowInput, loadWorkflowReady, 100)).reused, false);
+assert.equal((await workflowPreflights.assess(workflowInput, loadWorkflowReady, 500)).reused, true);
+assert.equal(workflowBudgetLoads, 1);
