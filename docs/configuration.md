@@ -38,6 +38,7 @@ npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Owner password for OAuth approval. Must be at least 16 characters. |
 | `DEVSPACE_WORKTREE_ROOT` | Directory for managed Git worktrees. Defaults to `~/.devspace/worktrees`. |
 | `DEVSPACE_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/devspace`. |
+| `DEVSPACE_INLINE_OUTPUT_CHARACTERS` | Maximum characters returned inline for text-heavy tool output. Defaults to `12000`; larger results use a bounded head/tail preview. |
 | `DEVSPACE_WORKFLOW_TOOLS` | `compact` by default; use `advanced` for low-level workflow lifecycle tools. |
 | `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `600000`. |
 | `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `60000`. |

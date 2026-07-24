@@ -48,8 +48,13 @@ import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
+import {
+  createOutputPreview,
+  outputMetadata,
+  outputReceiptText,
+} from "./tool-output.js";
 import { createWorkspaceStore } from "./workspace-store.js";
-import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
+import { formatAgentsPath, type LoadedAgentsFile, WorkspaceRegistry } from "./workspaces.js";
 import {
   isLocalAgentProvider,
   summarizeLocalAgentProfile,
@@ -133,6 +138,11 @@ const serverConfigs = new WeakMap<McpServer, ServerConfig>();
 const registerAppTool = ((server: McpServer, name: string, ...rest: unknown[]) => {
   const config = serverConfigs.get(server);
   if (config && !enabledToolNames(config).includes(name)) return undefined;
+  if (config && typeof rest.at(-1) === "function") {
+    const handler = rest.at(-1) as (...args: unknown[]) => unknown;
+    rest[rest.length - 1] = async (...args: unknown[]) =>
+      boundRegisteredToolResult(await handler(...args), config.inlineOutputCharacters);
+  }
   return (registerExtAppTool as (...args: unknown[]) => unknown)(server, name, ...rest);
 }) as typeof registerExtAppTool;
 const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
@@ -166,6 +176,50 @@ interface RunningServer {
 type ToolContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
+
+function boundRegisteredToolResult(result: unknown, maxCharacters: number): unknown {
+  if (!result || typeof result !== "object") return result;
+  const response = result as {
+    content?: ToolContent[];
+    structuredContent?: Record<string, unknown>;
+    _meta?: { card?: { payload?: { content?: ToolContent[] }; summary?: Record<string, unknown> } };
+  };
+  if (!Array.isArray(response.content)) return result;
+
+  const preview = createOutputPreview(contentText(response.content), maxCharacters);
+  if (!preview.truncated) return result;
+
+  const nonTextContent = response.content.filter((item) => item.type !== "text");
+  const boundedContent: ToolContent[] = [textBlock(preview.text), ...nonTextContent];
+  const metadata = outputMetadata(preview);
+  const structuredContent =
+    response.structuredContent && typeof response.structuredContent.result === "string"
+      ? {
+          ...response.structuredContent,
+          result: preview.text,
+          outputReceipt: outputReceiptText(preview),
+          ...metadata,
+        }
+      : response.structuredContent;
+  const card = response._meta?.card;
+  return {
+    ...response,
+    content: boundedContent,
+    structuredContent,
+    _meta: card
+      ? {
+          ...response._meta,
+          card: {
+            ...card,
+            summary: { ...card.summary, ...metadata },
+            payload: card.payload
+              ? { ...card.payload, content: boundedContent }
+              : card.payload,
+          },
+        }
+      : response._meta,
+  };
+}
 
 interface WorkspaceAppManifestEntry {
   file: string;
@@ -308,7 +362,7 @@ function serverInstructions(config: ServerConfig): string {
     ? "Skills are optional internal execution knowledge. Load one silently only when the process materially affects safety or quality, or when the user explicitly names it; never require the user to choose a Skill. "
     : "";
 
-  const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
+  const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Path-aware tools return newly encountered nested AGENTS.md or CLAUDE.md files when entering their directory; follow those instructions before continuing. `;
 
   const showChanges =
     config.widgets === "changes"
@@ -324,6 +378,12 @@ function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
       .describe(
         "Model-readable result text for follow-up reasoning and plain MCP hosts.",
       ),
+    outputReceipt: z.string().optional(),
+    outputCharacters: z.number().int().nonnegative().optional(),
+    outputLines: z.number().int().nonnegative().optional(),
+    inlineOutputCharacters: z.number().int().nonnegative().optional(),
+    inlineOutputTruncated: z.boolean().optional(),
+    omittedOutputCharacters: z.number().int().nonnegative().optional(),
     ...extra,
   };
 }
@@ -712,6 +772,15 @@ function textBlock(text: string): ToolContent {
   return { type: "text", text };
 }
 
+function instructionContent(
+  agentsFiles: LoadedAgentsFile[],
+  workspaceRoot: string,
+): ToolContent[] {
+  return agentsFiles.map((file) => textBlock(
+    `Loaded project instructions from ${formatAgentsPath(file.path, workspaceRoot)}:\n${file.content}`,
+  ));
+}
+
 function textSummary(content: ToolContent[]): {
   lines: number;
   characters: number;
@@ -888,9 +957,10 @@ function processToolResponse(
   workspaceId: string,
   snapshot: ProcessSnapshot,
   summary: Record<string, unknown>,
+  additionalContent: ToolContent[] = [],
 ) {
   const result = processResult(snapshot);
-  const content = [textBlock(result)];
+  const content = [textBlock(result), ...additionalContent];
   const outputSummary = textSummary(snapshot.output ? [textBlock(snapshot.output)] : []);
   return {
     content,
@@ -965,6 +1035,7 @@ function registerCodexProcessTools(
       authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
+      const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, cwd, "directory");
       const snapshot = await processSessions.start({
         workspaceId,
         command: cmd,
@@ -993,7 +1064,7 @@ function registerCodexProcessTools(
         running: snapshot.running,
         exitCode: snapshot.exitCode,
         wallTimeMs: snapshot.wallTimeMs,
-      });
+      }, instructionContent(agentsFiles, workspace.root));
     },
   );
 
@@ -1485,7 +1556,7 @@ export function createMcpServer(
       description:
         [
           "Read a file inside an open workspace. Use this for file inspection instead of shell commands like cat or sed. Call open_workspace first and pass workspaceId.",
-          "Use this tool to inspect relevant AGENTS.md or CLAUDE.md files listed by open_workspace before working in nested directories.",
+          "When this path enters a directory with nested AGENTS.md or CLAUDE.md, DevSpace returns those instructions with the file content.",
           config.skillsEnabled
             ? "Skill files may be read outside the workspace only when the user explicitly requests one or its process materially affects safety or quality; Skill selection remains an internal implementation detail."
             : "",
@@ -1524,6 +1595,9 @@ export function createMcpServer(
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const readPath = workspaces.resolveReadPath(workspace, input.path);
+      const agentsFiles = readPath.skillRead
+        ? []
+        : await workspaces.loadAgentsFilesForPath(workspace, readPath.absolutePath);
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
         {
@@ -1542,9 +1616,10 @@ export function createMcpServer(
         return response;
       }
       workspaces.markReadPathLoaded(workspace, readPath);
+      const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
 
       const summary = {
-        ...textSummary(response.content),
+        ...textSummary(content),
         offset: input.offset ?? 1,
         limited: input.limit !== undefined,
       };
@@ -1558,17 +1633,18 @@ export function createMcpServer(
 
       return {
         ...response,
+        content,
         _meta: {
           tool: toolNames.read,
           card: {
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: response.content },
+            payload: { content },
           },
         },
         structuredContent: {
-          result: contentText(response.content),
+          result: contentText(content),
         },
       };
     },
@@ -2783,7 +2859,8 @@ export function createMcpServer(
       const startedAt = performance.now();
       authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
-      workspaces.resolvePath(workspace, input.path);
+      const path = workspaces.resolvePath(workspace, input.path);
+      const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, path);
       const response = await writeFileTool(input, {
         cwd: workspace.root,
         root: workspace.root,
@@ -2799,6 +2876,7 @@ export function createMcpServer(
       }
 
       const patch = newFilePatch(input.path, input.content);
+      const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
       const stats = countDiffStats(patch);
       const summary = {
         ...stats,
@@ -2815,6 +2893,7 @@ export function createMcpServer(
 
       return {
         ...response,
+        content,
         _meta: {
           tool: toolNames.write,
           card: {
@@ -2822,13 +2901,13 @@ export function createMcpServer(
             path: input.path,
             summary,
             payload: {
-              content: response.content,
+              content,
               patch,
             },
           },
         },
         structuredContent: {
-          result: contentText(response.content),
+          result: contentText(content),
         },
       };
     },
@@ -2872,7 +2951,8 @@ export function createMcpServer(
       const startedAt = performance.now();
       authorizeWorkspaceWrite(config, workspaceId, workSessionId);
       const workspace = workspaces.getWorkspace(workspaceId);
-      workspaces.resolvePath(workspace, input.path);
+      const path = workspaces.resolvePath(workspace, input.path);
+      const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, path);
       const response = await editFileTool(input, {
         cwd: workspace.root,
         root: workspace.root,
@@ -2895,7 +2975,10 @@ export function createMcpServer(
         editCount: input.edits.length,
       };
       const editResultText = `Edited ${input.path} (+${stats.additions} -${stats.removals}).`;
-      const editContent = [textBlock(editResultText)];
+      const editContent = [
+        textBlock(editResultText),
+        ...instructionContent(agentsFiles, workspace.root),
+      ];
       logToolCall(config, {
         tool: toolNames.edit,
         workspaceId,
@@ -3095,7 +3178,10 @@ export function createMcpServer(
       async ({ workspaceId, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
-        if (input.path) workspaces.resolvePath(workspace, input.path);
+        const path = input.path
+          ? workspaces.resolvePath(workspace, input.path)
+          : workspace.root;
+        const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, path);
         const response = await grepFilesTool(input, {
           cwd: workspace.root,
           root: workspace.root,
@@ -3110,10 +3196,11 @@ export function createMcpServer(
           return response;
         }
 
+        const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
         const summary = {
           pattern: input.pattern,
           scope: input.path ?? ".",
-          ...textSummary(response.content),
+          ...textSummary(content),
         };
         logToolCall(config, {
           tool: toolNames.grep,
@@ -3125,17 +3212,18 @@ export function createMcpServer(
 
         return {
           ...response,
+          content,
           _meta: {
             tool: toolNames.grep,
             card: {
               workspaceId,
               path: input.path,
               summary,
-              payload: { content: response.content },
+              payload: { content },
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentText(content),
           },
         };
       },
@@ -3165,7 +3253,10 @@ export function createMcpServer(
       async ({ workspaceId, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
-        if (input.path) workspaces.resolvePath(workspace, input.path);
+        const path = input.path
+          ? workspaces.resolvePath(workspace, input.path)
+          : workspace.root;
+        const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, path);
         const response = await findFilesTool(input, {
           cwd: workspace.root,
           root: workspace.root,
@@ -3180,10 +3271,11 @@ export function createMcpServer(
           return response;
         }
 
+        const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
         const summary = {
           pattern: input.pattern,
           scope: input.path ?? ".",
-          ...textSummary(response.content),
+          ...textSummary(content),
         };
         logToolCall(config, {
           tool: toolNames.glob,
@@ -3195,17 +3287,18 @@ export function createMcpServer(
 
         return {
           ...response,
+          content,
           _meta: {
             tool: toolNames.glob,
             card: {
               workspaceId,
               path: input.path,
               summary,
-              payload: { content: response.content },
+              payload: { content },
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentText(content),
           },
         };
       },
@@ -3235,7 +3328,8 @@ export function createMcpServer(
       async ({ workspaceId, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
-        workspaces.resolvePath(workspace, input.path);
+        const path = workspaces.resolvePath(workspace, input.path);
+        const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, path);
         const response = await listDirectoryTool(input, {
           cwd: workspace.root,
           root: workspace.root,
@@ -3250,7 +3344,8 @@ export function createMcpServer(
           return response;
         }
 
-        const summary = textSummary(response.content);
+        const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
+        const summary = textSummary(content);
         logToolCall(config, {
           tool: toolNames.ls,
           workspaceId,
@@ -3261,17 +3356,18 @@ export function createMcpServer(
 
         return {
           ...response,
+          content,
           _meta: {
             tool: toolNames.ls,
             card: {
               workspaceId,
               path: input.path,
               summary,
-              payload: { content: response.content },
+              payload: { content },
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentText(content),
           },
         };
       },
@@ -3322,6 +3418,7 @@ export function createMcpServer(
         workspace,
         workingDirectory,
       );
+      const agentsFiles = await workspaces.loadAgentsFilesForPath(workspace, cwd, "directory");
       if (config.readOnlyLab) {
         const blockReason = restrictedShellBlockReason(input.command);
         if (blockReason) {
@@ -3359,10 +3456,11 @@ export function createMcpServer(
         return response;
       }
 
+      const content = [...response.content, ...instructionContent(agentsFiles, workspace.root)];
       const summary = {
         command: input.command,
         workingDirectory: workingDirectory ?? ".",
-        ...textSummary(response.content),
+        ...textSummary(content),
       };
       logToolCall(config, {
         tool: toolNames.shell,
@@ -3376,17 +3474,18 @@ export function createMcpServer(
 
       return {
         ...response,
+        content,
         _meta: {
           tool: toolNames.shell,
           card: {
             workspaceId,
             path: workingDirectory,
             summary,
-            payload: { content: response.content },
+            payload: { content },
           },
         },
         structuredContent: {
-          result: contentText(response.content),
+          result: contentText(content),
         },
       };
     },

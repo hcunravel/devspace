@@ -35,6 +35,7 @@ const config: ServerConfig = {
   toolMode: "full",
   workflowToolMode: "advanced",
   widgets: "off",
+  inlineOutputCharacters: 12_000,
   stateDir: join(root, "state"),
   worktreeRoot: join(root, "worktrees"),
   skillsEnabled: true,
