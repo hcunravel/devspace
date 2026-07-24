@@ -114,6 +114,12 @@ import { WorkflowQuotaBudgetStore } from "./workflow-quota-budget-store.js";
 import { WorkflowRunStore } from "./workflow-run-store.js";
 import { buildWorkflowRecoveryCapsule } from "./workflow-recovery.js";
 import {
+  buildControlledDynamicWorkflow,
+  type DynamicWorkflowStageKind,
+  type DynamicWorkflowStageStatus,
+} from "./dynamic-workflow.js";
+import { DynamicWorkflowStore } from "./dynamic-workflow-store.js";
+import {
   classifyWorkflowError,
   formatStructuredWorkflowError,
   withAutomaticRecovery,
@@ -662,14 +668,50 @@ async function executeDelegatedWorkflow(input: {
   autoAccept: boolean;
   maxRepairAttempts: number;
 }): Promise<void> {
-  let implementation = await input.runner.execute({
-    agentId: input.implementation.agentId,
-    runId: input.implementation.runId,
-    prompt: input.implementation.prompt,
-    schedulerKind: "in_process",
-    schedulerHandle: input.bootId,
-    schema: input.implementation.schema,
-  });
+  updateDynamicWorkflowStage(
+    input.config,
+    input.workflowRunId,
+    "inspect",
+    "completed",
+    "devspace",
+    ["Managed workspace preparation completed."],
+  );
+  updateDynamicWorkflowStage(
+    input.config,
+    input.workflowRunId,
+    "implement",
+    "running",
+    "codex",
+  );
+  let implementation: LocalAgentRecord;
+  try {
+    implementation = await input.runner.execute({
+      agentId: input.implementation.agentId,
+      runId: input.implementation.runId,
+      prompt: input.implementation.prompt,
+      schedulerKind: "in_process",
+      schedulerHandle: input.bootId,
+      schema: input.implementation.schema,
+    });
+  } catch (error) {
+    updateDynamicWorkflowStage(
+      input.config,
+      input.workflowRunId,
+      "implement",
+      "failed",
+      "codex",
+      [classifyWorkflowError(error).code],
+    );
+    throw error;
+  }
+  updateDynamicWorkflowStage(
+    input.config,
+    input.workflowRunId,
+    "implement",
+    implementation.error || implementation.status === "stopped" ? "failed" : "completed",
+    "codex",
+    [implementation.status],
+  );
   appendWorkflowRunEvent(input.config, input.workflowRunId, "implementation_finished", {
     status: implementation.status,
     error: Boolean(implementation.error),
@@ -677,6 +719,15 @@ async function executeDelegatedWorkflow(input: {
   if (implementation.status === "stopped") return;
   if (!input.autoAccept) return;
 
+  updateDynamicWorkflowStage(input.config, input.workflowRunId, "verify", "running", "codex");
+  updateDynamicWorkflowStage(
+    input.config,
+    input.workflowRunId,
+    "verify",
+    implementation.error ? "failed" : "completed",
+    "codex",
+    ["Implementation agent completed task-scoped verification."],
+  );
   let acceptanceResponse = implementation.error
     ? `Implementation failed before acceptance: ${implementation.error}\nACCEPTANCE: FAIL`
     : "";
@@ -684,6 +735,7 @@ async function executeDelegatedWorkflow(input: {
   let repairAttempts = 0;
 
   while (!implementation.error) {
+    updateDynamicWorkflowStage(input.config, input.workflowRunId, "accept", "running", "codex");
     const acceptanceModel = input.quotaBudget?.budget.acceptance.model ?? "gpt-5.6-terra";
     const acceptanceThinking = input.quotaBudget?.budget.acceptance.thinking ?? "high";
     const quota = await checkCodexQuota({
@@ -694,6 +746,14 @@ async function executeDelegatedWorkflow(input: {
     if (quota.verdict === "BLOCKED" || quota.verdict === "UNAVAILABLE") {
       acceptanceResponse = `${formatCodexQuotaAssessment(quota)}\nAcceptance agent was not started.\nACCEPTANCE: FAIL`;
       verdict = "FAIL";
+      updateDynamicWorkflowStage(
+        input.config,
+        input.workflowRunId,
+        "accept",
+        "failed",
+        "codex",
+        [quota.verdict],
+      );
       break;
     }
 
@@ -745,6 +805,14 @@ async function executeDelegatedWorkflow(input: {
     } catch (error) {
       acceptanceResponse = `${formatStructuredWorkflowError(error)}\nAcceptance agent was not recovered.\nACCEPTANCE: FAIL`;
       verdict = "FAIL";
+      updateDynamicWorkflowStage(
+        input.config,
+        input.workflowRunId,
+        "accept",
+        "failed",
+        "codex",
+        [classifyWorkflowError(error).code],
+      );
       break;
     }
     acceptanceResponse = acceptance.latestResponse ?? acceptance.error ?? "Acceptance agent returned no result.";
@@ -757,6 +825,14 @@ async function executeDelegatedWorkflow(input: {
       repairAttempt: repairAttempts,
       error: Boolean(acceptance.error),
     });
+    updateDynamicWorkflowStage(
+      input.config,
+      input.workflowRunId,
+      "accept",
+      verdict === "PASS" ? "completed" : "failed",
+      "codex",
+      [verdict],
+    );
     if (verdict === "PASS" || repairAttempts >= input.maxRepairAttempts) break;
 
     const repairQuota = await checkCodexQuota({
@@ -771,6 +847,13 @@ async function executeDelegatedWorkflow(input: {
 
     repairAttempts += 1;
     try {
+      updateDynamicWorkflowStage(
+        input.config,
+        input.workflowRunId,
+        "repair",
+        "running",
+        "codex",
+      );
       appendWorkflowRunEvent(input.config, input.workflowRunId, "repair_started", {
         attempt: repairAttempts,
         model: implementation.model,
@@ -793,9 +876,25 @@ async function executeDelegatedWorkflow(input: {
         status: implementation.status,
         error: Boolean(implementation.error),
       });
+      updateDynamicWorkflowStage(
+        input.config,
+        input.workflowRunId,
+        "repair",
+        implementation.error ? "failed" : "completed",
+        "codex",
+        [implementation.status],
+      );
     } catch (error) {
       acceptanceResponse = `Repair agent failed to start: ${errorMessage(error)}\nACCEPTANCE: FAIL`;
       verdict = "FAIL";
+      updateDynamicWorkflowStage(
+        input.config,
+        input.workflowRunId,
+        "repair",
+        "failed",
+        "codex",
+        [classifyWorkflowError(error).code],
+      );
       break;
     }
     if (implementation.error) {
@@ -811,6 +910,13 @@ async function executeDelegatedWorkflow(input: {
     if (!input.workSessionId) {
       throw new Error("Automated delegated acceptance requires a managed Writer Session.");
     }
+    updateDynamicWorkflowStage(
+      input.config,
+      input.workflowRunId,
+      "finalize",
+      "running",
+      "system",
+    );
     finished = await finishWorkflowTask({
       stateDir: input.config.stateDir,
       workspaceId: input.workspaceId,
@@ -831,9 +937,25 @@ async function executeDelegatedWorkflow(input: {
       commitMessage: `chore: accept ${input.taskRelativePath.split("/").at(-1)?.replace(/\.md$/, "") ?? "task"}`.slice(0, 200),
       autoCommitAccepted: input.config.autoCommitAccepted,
     });
+    updateDynamicWorkflowStage(
+      input.config,
+      input.workflowRunId,
+      "finalize",
+      finished.taskCompleted ? "completed" : "failed",
+      "system",
+      [finished.run.status],
+    );
   } catch (error) {
     finishError = errorMessage(error);
     acceptanceResponse += `\n\nWorkflow finalization failed: ${finishError}`;
+    updateDynamicWorkflowStage(
+      input.config,
+      input.workflowRunId,
+      "finalize",
+      "failed",
+      "system",
+      [classifyWorkflowError(error).code],
+    );
   }
 
   const finalVerdict = finished?.verdict ?? "FAIL";
@@ -1342,7 +1464,10 @@ function registerWorkflowControlPlaneTools(
       ...input,
       implementationRoute: routing.route,
     }));
-    await ensureRunForPreparation(config, preparation);
+    await ensureRunForPreparation(config, preparation, {
+      intent: input.intent,
+      taskContent: input.request,
+    });
     return controlResponse(preparation);
   });
 
@@ -1406,7 +1531,19 @@ function registerWorkflowControlPlaneTools(
       config,
       (control) => control.startWorkSession({ taskId, workspaceId, workspaceRoot: workspace.root, mode }),
     );
-    if (session.mode === "writer") await ensureWorkflowRun({ stateDir: config.stateDir, session });
+    if (session.mode === "writer") {
+      const run = await ensureWorkflowRun({ stateDir: config.stateDir, session });
+      const context = withWorkflowControlPlane(
+        config,
+        (control) => control.getSessionContext(session.id),
+      );
+      ensureDynamicWorkflowPlan(config, {
+        runId: run.id,
+        intent: "implement",
+        route: session.implementationRoute,
+        taskContent: context.task.title,
+      });
+    }
     return controlResponse(session);
   });
 
@@ -1419,7 +1556,13 @@ function registerWorkflowControlPlaneTools(
       config,
       (control) => control.resumeTask({ taskId, workspaceId, workspaceRoot: workspace.root }),
     );
-    await ensureWorkflowRun({ stateDir: config.stateDir, session: context.session });
+    const run = await ensureWorkflowRun({ stateDir: config.stateDir, session: context.session });
+    ensureDynamicWorkflowPlan(config, {
+      runId: run.id,
+      intent: "implement",
+      route: context.session.implementationRoute,
+      taskContent: context.task.title,
+    });
     return controlResponse(context);
   });
 
@@ -1488,6 +1631,9 @@ function registerWorkflowControlPlaneTools(
       `Session: ${capsule.session.status}, writerLeaseLive=${capsule.session.writerLeaseLive}`,
       capsule.run ? `Run: ${capsule.run.id} (${capsule.run.status})` : "Run: none",
       capsule.quota ? `Quota: ${capsule.quota.verdict}, ${capsule.quota.fullReserve}` : "Quota: none",
+      capsule.dynamicWorkflow
+        ? `Dynamic workflow: ${capsule.dynamicWorkflow.status}, current=${capsule.dynamicWorkflow.currentStage ?? "none"}`
+        : "Dynamic workflow: none",
       `Attributed files: ${capsule.workspace.changedFiles.join(", ") || "none"}`,
       `Next: ${capsule.nextAction.action} - ${capsule.nextAction.reason}`,
     ].join("\n");
@@ -1495,6 +1641,58 @@ function registerWorkflowControlPlaneTools(
       content: [textBlock(result)],
       structuredContent: { result, capsule },
     };
+  });
+
+  registerAppTool(server, TOOL_NAMES.workflow.showDynamicWorkflow, {
+    title: "Show dynamic workflow",
+    description:
+      "Show the policy-bounded stage plan for a managed Workflow Run, including allowed executors, attempt limits, stage status, and immutable safety constraints.",
+    inputSchema: {
+      workSessionId: z.string().describe("Workflow Writer Session whose controlled stage plan should be shown."),
+    },
+    outputSchema: resultOutputSchema({
+      runId: z.string(),
+      revision: z.number().int().positive(),
+      workflow: z.unknown(),
+    }),
+    ...readMeta,
+  }, async ({ workSessionId }) => {
+    const context = withWorkflowControlPlane(
+      config,
+      (control) => control.getSessionContext(workSessionId),
+    );
+    const runs = new WorkflowRunStore(config.stateDir);
+    let runId: string;
+    try {
+      const run = runs.getByWorkSession(context.session.id);
+      if (!run) throw new Error("No Workflow Run exists for this Session.");
+      runId = run.id;
+    } finally {
+      runs.close();
+    }
+    const workflows = new DynamicWorkflowStore(config.stateDir);
+    try {
+      const stored = workflows.get(runId);
+      if (!stored) throw new Error("No Dynamic Workflow exists for this Run.");
+      const result = [
+        `Dynamic Workflow: ${stored.workflow.status} revision=${stored.revision}`,
+        ...stored.workflow.stages.map((stage) =>
+          `${stage.kind}: ${stage.status} | preferred=${stage.preferredExecutor} | allowed=${stage.allowedExecutors.join(",") || "none"} | attempts=${stage.attempts}/${stage.maxAttempts}`
+        ),
+        "Policy: acceptance required; exact-file commit required; push disabled; permission escalation disabled.",
+      ].join("\n");
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          runId,
+          revision: stored.revision,
+          workflow: stored.workflow,
+        },
+      };
+    } finally {
+      workflows.close();
+    }
   });
 
   registerAppTool(server, TOOL_NAMES.workflow.finishTask, {
@@ -1528,22 +1726,126 @@ function registerWorkflowControlPlaneTools(
   }, async ({ workspaceId, workSessionId, verdict, summary, source, checks, issues, evidence, nextSteps, commitMessage }) => {
     const startedAt = performance.now();
     const workspace = workspaces.getWorkspace(workspaceId);
-    const finished = await finishWorkflowTask({
-      stateDir: config.stateDir,
-      workspaceId,
-      workspaceRoot: workspace.root,
-      workSessionId,
-      verdict,
-      summary,
-      source,
+    if (verdict === "PASS" && checks.length === 0) {
+      throw new WorkflowError({
+        code: "ACCEPTANCE_FAILED",
+        message: "A PASS finish_task verdict requires at least one concrete verification check.",
+        retryable: false,
+        recoveryAction: "REVIEW_ACCEPTANCE",
+      });
+    }
+    const runs = new WorkflowRunStore(config.stateDir);
+    let workflowRunId: string;
+    try {
+      const run = runs.getByWorkSession(workSessionId);
+      if (!run) throw new Error("No Workflow Run exists for this Session.");
+      workflowRunId = run.id;
+    } finally {
+      runs.close();
+    }
+    const workflows = new DynamicWorkflowStore(config.stateDir);
+    try {
+      const workflow = workflows.get(workflowRunId);
+      if (!workflow) throw new Error("No Dynamic Workflow exists for this Run.");
+      const stageStatus = (kind: DynamicWorkflowStageKind) =>
+        workflow.workflow.stages.find((stage) => stage.kind === kind)?.status;
+      if (stageStatus("accept") === "failed") {
+        updateDynamicWorkflowStage(config, workflowRunId, "repair", "running", "devspace");
+        updateDynamicWorkflowStage(
+          config,
+          workflowRunId,
+          "repair",
+          "completed",
+          "devspace",
+          ["Direct bounded repair completed before renewed acceptance."],
+        );
+      }
+      if (stageStatus("implement") === "pending") {
+        updateDynamicWorkflowStage(
+          config,
+          workflowRunId,
+          "inspect",
+          "completed",
+          "devspace",
+          ["Managed workspace preparation completed."],
+        );
+        updateDynamicWorkflowStage(config, workflowRunId, "implement", "running", "devspace");
+        updateDynamicWorkflowStage(
+          config,
+          workflowRunId,
+          "implement",
+          "completed",
+          "devspace",
+          ["Direct implementation reached finish_task."],
+        );
+      }
+    } finally {
+      workflows.close();
+    }
+    updateDynamicWorkflowStage(config, workflowRunId, "verify", "running", "devspace");
+    updateDynamicWorkflowStage(
+      config,
+      workflowRunId,
+      "verify",
+      "completed",
+      "devspace",
       checks,
-      issues,
-      evidence,
-      nextSteps,
-      actualRoute: "direct",
-      commitMessage,
-      autoCommitAccepted: config.autoCommitAccepted,
-    });
+    );
+    updateDynamicWorkflowStage(config, workflowRunId, "accept", "running", "devspace");
+    updateDynamicWorkflowStage(config, workflowRunId, "finalize", "running", "system");
+    let finished: Awaited<ReturnType<typeof finishWorkflowTask>>;
+    try {
+      finished = await finishWorkflowTask({
+        stateDir: config.stateDir,
+        workspaceId,
+        workspaceRoot: workspace.root,
+        workSessionId,
+        verdict,
+        summary,
+        source,
+        checks,
+        issues,
+        evidence,
+        nextSteps,
+        actualRoute: "direct",
+        commitMessage,
+        autoCommitAccepted: config.autoCommitAccepted,
+      });
+      updateDynamicWorkflowStage(
+        config,
+        workflowRunId,
+        "accept",
+        finished.verdict === "PASS" ? "completed" : "failed",
+        "devspace",
+        [finished.verdict],
+      );
+      updateDynamicWorkflowStage(
+        config,
+        workflowRunId,
+        "finalize",
+        finished.taskCompleted ? "completed" : "failed",
+        "system",
+        [finished.run.status],
+      );
+    } catch (error) {
+      updateDynamicWorkflowStage(
+        config,
+        workflowRunId,
+        "accept",
+        "failed",
+        "devspace",
+        [classifyWorkflowError(error).code],
+      );
+      updateDynamicWorkflowStage(
+        config,
+        workflowRunId,
+        "finalize",
+        "failed",
+        "system",
+        [classifyWorkflowError(error).code],
+      );
+      throw error;
+    }
     const result = [
       `Task finish verdict: ${finished.verdict}`,
       `Workflow Run: ${finished.run.id} (${finished.run.status})`,
@@ -1604,10 +1906,74 @@ function withWorkflowControlPlane<T>(config: ServerConfig, run: (control: Workfl
 async function ensureRunForPreparation(
   config: ServerConfig,
   preparation: PrepareWorkResult,
+  input?: { intent: WorkIntent; taskContent: string },
 ): Promise<void> {
   const session = preparation.context?.session;
   if (!session || session.mode !== "writer" || session.status !== "active") return;
-  await ensureWorkflowRun({ stateDir: config.stateDir, session });
+  const run = await ensureWorkflowRun({ stateDir: config.stateDir, session });
+  ensureDynamicWorkflowPlan(config, {
+    runId: run.id,
+    intent: input?.intent ?? "implement",
+    route: session.implementationRoute,
+    taskContent: input?.taskContent ?? preparation.context?.task.title ?? "Managed implementation",
+  });
+}
+
+function ensureDynamicWorkflowPlan(
+  config: ServerConfig,
+  input: {
+    runId: string;
+    intent: WorkIntent;
+    route: ImplementationRoute;
+    taskContent: string;
+    quota?: CodexWorkflowBudgetAssessment;
+    allowQuotaRisk?: boolean;
+    replan?: boolean;
+  },
+): void {
+  const workflows = new DynamicWorkflowStore(config.stateDir);
+  try {
+    const workflow = buildControlledDynamicWorkflow({
+      intent: input.intent,
+      requestedRoute: input.route,
+      taskContent: input.taskContent,
+      quota: input.quota,
+      allowQuotaRisk: input.allowQuotaRisk,
+    });
+    const existing = workflows.get(input.runId);
+    if (existing && input.replan) workflows.replan(input.runId, workflow);
+    else if (!existing) workflows.createOrGet(input.runId, workflow);
+    else return;
+    appendWorkflowRunEvent(config, input.runId, input.replan ? "dynamic_workflow_replanned" : "dynamic_workflow_created", {
+      status: workflow.status,
+      requestedRoute: workflow.requestedRoute,
+      stages: workflow.stages.map((stage) => stage.kind),
+    });
+  } finally {
+    workflows.close();
+  }
+}
+
+function updateDynamicWorkflowStage(
+  config: ServerConfig,
+  runId: string | undefined,
+  kind: DynamicWorkflowStageKind,
+  status: DynamicWorkflowStageStatus,
+  executor?: "devspace" | "codex" | "system",
+  evidence?: string[],
+): void {
+  if (!runId) return;
+  const workflows = new DynamicWorkflowStore(config.stateDir);
+  try {
+    workflows.updateStage({ runId, kind, status, executor, evidence });
+    appendWorkflowRunEvent(config, runId, "dynamic_stage_changed", {
+      stage: kind,
+      status,
+      executor,
+    });
+  } finally {
+    workflows.close();
+  }
 }
 
 function appendWorkflowRunEvent(
@@ -1810,7 +2176,10 @@ export function createMcpServer(
         verification,
         implementationRoute: routingDecision.route,
       }));
-      await ensureRunForPreparation(config, preparation);
+      await ensureRunForPreparation(config, preparation, {
+        intent,
+        taskContent: request,
+      });
       const recommendedAction = recommendedActionForPreparation(preparation, intent);
       const workSessionId = preparation.context?.session?.id;
       if (config.widgets === "changes") {
@@ -2991,6 +3360,7 @@ export function createMcpServer(
       let effectivePolicy: LocalAgentExecutionPolicy;
       let quotaAssessment: CodexWorkflowBudgetAssessment | undefined;
       let quotaReused = false;
+      let quotaBlockError: WorkflowError | undefined;
       let workflowTaskId: string | undefined;
       let workflowRunId: string | undefined;
       try {
@@ -3034,7 +3404,7 @@ export function createMcpServer(
           quotaAssessment = preflight.assessment;
           quotaReused = preflight.reused;
           if (quotaAssessment.verdict !== "READY" && !allowQuotaRisk) {
-            throw new WorkflowError({
+            quotaBlockError = new WorkflowError({
               code: quotaAssessment.verdict === "UNAVAILABLE"
                 ? "QUOTA_UNAVAILABLE"
                 : "QUOTA_BLOCKED",
@@ -3081,6 +3451,15 @@ export function createMcpServer(
           actualRoute: effectivePolicy === "read_only" ? undefined : "delegated",
         });
         workflowRunId = run.id;
+        ensureDynamicWorkflowPlan(config, {
+          runId: run.id,
+          intent: "implement",
+          route: context.session.implementationRoute,
+          taskContent: resolvedTask.content,
+          quota: quotaAssessment,
+          allowQuotaRisk,
+          replan: true,
+        });
         if (quotaAssessment) {
           const budgets = new WorkflowQuotaBudgetStore(config.stateDir);
           try {
@@ -3100,6 +3479,7 @@ export function createMcpServer(
           }
         }
       }
+      if (quotaBlockError) throw quotaBlockError;
 
       const record = await localAgentRunner.start({
         workspaceId,

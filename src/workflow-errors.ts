@@ -194,7 +194,7 @@ function classifyMessage(message: string): StructuredWorkflowError {
       recoveryAction: "FIX_AUTHORIZATION",
     };
   }
-  if (/scope|outside workspace|another work session owns|revision conflict|requires delegated implementation|requires direct implementation/.test(lower)) {
+  if (/scope|outside workspace|another work session owns|revision conflict|requires delegated implementation|requires direct implementation|dynamic workflow/.test(lower)) {
     return {
       code: "SCOPE_CONFLICT",
       message,

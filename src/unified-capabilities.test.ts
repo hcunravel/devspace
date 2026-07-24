@@ -145,6 +145,7 @@ try {
     "finish_task",
     "get_recovery_capsule",
     "show_run_timeline",
+    "show_dynamic_workflow",
     "create_codex_task",
     "create_acceptance_report",
     "commit_accepted_task",
@@ -280,6 +281,20 @@ try {
   });
   assert.equal(runTimeline.isError, undefined, resultText(runTimeline));
   assert.match(resultText(runTimeline), /Run started/);
+  const dynamicWorkflow = await client.callTool({
+    name: "show_dynamic_workflow",
+    arguments: { workSessionId: String(implementationStructured.workSessionId) },
+  });
+  assert.equal(dynamicWorkflow.isError, undefined, resultText(dynamicWorkflow));
+  assert.match(resultText(dynamicWorkflow), /acceptance required/);
+  assert.match(resultText(dynamicWorkflow), /push disabled/);
+  const dynamicWorkflowValue = (
+    dynamicWorkflow.structuredContent as Record<string, unknown>
+  ).workflow as Record<string, unknown>;
+  assert.equal(
+    (dynamicWorkflowValue.policy as Record<string, unknown>).mayEscalatePermissions,
+    false,
+  );
   const delegatedDirectWrite = await callExpectError("write", {
     workspaceId: String(implementationStructured.workspaceId),
     workSessionId: String(implementationStructured.workSessionId),

@@ -20,6 +20,7 @@ export const TOOL_NAMES = {
     createTask: "create_task", listTasks: "list_tasks", updateTask: "update_task",
     startWorkSession: "start_work_session", resumeTask: "resume_task", showWorkSession: "show_work_session",
     showRunTimeline: "show_run_timeline", getRecoveryCapsule: "get_recovery_capsule",
+    showDynamicWorkflow: "show_dynamic_workflow",
     checkpointSession: "checkpoint_session", handoffSession: "handoff_session", closeWorkSession: "close_work_session",
   },
   delegation: {

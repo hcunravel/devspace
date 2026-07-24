@@ -62,6 +62,11 @@ const migrations: Migration[] = [
     name: "workflow-task-quota-budget",
     up: migrateWorkflowTaskQuotaBudget,
   },
+  {
+    version: 12,
+    name: "controlled-dynamic-workflow",
+    up: migrateControlledDynamicWorkflow,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -289,6 +294,18 @@ function migrateWorkflowTaskQuotaBudget(sqlite: Database.Database): void {
     );
     create index if not exists workflow_task_quota_budgets_session_idx
       on workflow_task_quota_budgets(work_session_id, updated_at desc);
+  `);
+}
+
+function migrateControlledDynamicWorkflow(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workflow_run_plans (
+      run_id text primary key references workflow_runs(id) on delete cascade,
+      payload_json text not null,
+      revision integer not null,
+      created_at text not null,
+      updated_at text not null
+    );
   `);
 }
 

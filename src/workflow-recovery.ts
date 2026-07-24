@@ -2,6 +2,7 @@ import {
   changedFilesSince,
   snapshotWorkspaceChanges,
 } from "./delegated-acceptance.js";
+import { DynamicWorkflowStore } from "./dynamic-workflow-store.js";
 import { WorkflowControlPlane } from "./workflow-control-plane.js";
 import {
   WorkflowQuotaBudgetStore,
@@ -47,6 +48,11 @@ export interface WorkflowRecoveryCapsule {
     acceptance: string;
     fullReserve: string;
   };
+  dynamicWorkflow?: {
+    status: string;
+    revision: number;
+    currentStage?: string;
+  };
   workspace: {
     root: string;
     changedFiles: string[];
@@ -67,10 +73,12 @@ export async function buildWorkflowRecoveryCapsule(input: {
   const control = new WorkflowControlPlane(input.stateDir);
   const runs = new WorkflowRunStore(input.stateDir);
   const budgets = new WorkflowQuotaBudgetStore(input.stateDir);
+  const workflows = new DynamicWorkflowStore(input.stateDir);
   try {
     const context = control.getSessionContext(input.workSessionId);
     const run = runs.getByWorkSession(input.workSessionId);
     const budget = budgets.get(context.task.id);
+    const dynamicWorkflow = run ? workflows.get(run.id) : undefined;
     const events = run ? runs.listEvents(run.id) : [];
     const timeline = events.map(timelineEntry);
     const current = await snapshotWorkspaceChanges(
@@ -114,6 +122,16 @@ export async function buildWorkflowRecoveryCapsule(input: {
       },
       run: run ? visibleRun(run) : undefined,
       quota: budget ? visibleBudget(budget) : undefined,
+      dynamicWorkflow: dynamicWorkflow
+        ? {
+            status: dynamicWorkflow.workflow.status,
+            revision: dynamicWorkflow.revision,
+            currentStage: dynamicWorkflow.workflow.stages.find(
+              (stage) => stage.status === "running" ||
+                (stage.required && stage.status === "pending"),
+            )?.kind,
+          }
+        : undefined,
       workspace: {
         root: context.session.workspaceRoot,
         changedFiles,
@@ -130,6 +148,7 @@ export async function buildWorkflowRecoveryCapsule(input: {
       }),
     };
   } finally {
+    workflows.close();
     budgets.close();
     runs.close();
     control.close();
@@ -168,6 +187,12 @@ function summarizeEvent(event: WorkflowRunEvent): string {
       return `Bounded repair finished with status ${string(payload.status) ?? "unknown"}.`;
     case "auto_recovery":
       return `Automatic recovery retried ${string(payload.stage) ?? "operation"} after ${string(payload.code) ?? "transient error"}.`;
+    case "dynamic_workflow_created":
+      return `Controlled Dynamic Workflow created with status ${string(payload.status) ?? "unknown"}.`;
+    case "dynamic_workflow_replanned":
+      return `Controlled Dynamic Workflow replanned with status ${string(payload.status) ?? "unknown"}.`;
+    case "dynamic_stage_changed":
+      return `Dynamic stage ${string(payload.stage) ?? "unknown"} changed to ${string(payload.status) ?? "unknown"}.`;
     case "status_accepting":
       return `Finalization started with requested verdict ${string(payload.requestedVerdict) ?? "unknown"}.`;
     case "status_accepted":

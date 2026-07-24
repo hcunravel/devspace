@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { assessCodexWorkflowBudget } from "./codex-quota.js";
 import { snapshotWorkspaceChanges } from "./delegated-acceptance.js";
+import { DynamicWorkflowStore } from "./dynamic-workflow-store.js";
+import { buildControlledDynamicWorkflow } from "./dynamic-workflow.js";
 import { WorkflowControlPlane } from "./workflow-control-plane.js";
 import { ensureWorkflowRun } from "./workflow-finalizer.js";
 import { WorkflowQuotaBudgetStore } from "./workflow-quota-budget-store.js";
@@ -72,6 +74,19 @@ try {
     baseline: await snapshotWorkspaceChanges(workspaceRoot),
     actualRoute: "delegated",
   });
+  const workflows = new DynamicWorkflowStore(stateDir);
+  workflows.createOrGet(run.id, buildControlledDynamicWorkflow({
+    intent: "implement",
+    requestedRoute: "delegated",
+    taskContent: task.title,
+  }));
+  workflows.updateStage({
+    runId: run.id,
+    kind: "inspect",
+    status: "completed",
+    executor: "devspace",
+  });
+  workflows.close();
   await writeFile(join(workspaceRoot, "feature.ts"), "export const value = 1;\n");
   const assessment = assessCodexWorkflowBudget({
     snapshot: {
@@ -101,6 +116,8 @@ try {
   assert.equal(capsule.task.id, task.id);
   assert.equal(capsule.run?.id, run.id);
   assert.equal(capsule.quota?.verdict, "READY");
+  assert.equal(capsule.dynamicWorkflow?.status, "active");
+  assert.equal(capsule.dynamicWorkflow?.currentStage, "implement");
   assert.deepEqual(capsule.workspace.changedFiles, ["feature.ts"]);
   assert.equal(capsule.nextAction.action, "SHOW_SUBAGENT");
   assert.match(capsule.timeline.map((entry) => entry.summary).join("\n"), /Quota budget: READY/);
