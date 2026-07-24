@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { delimiter } from "node:path";
 import {
   claudeCommandEnvironment,
+  claudeOutputFormatOptions,
   createLocalAgentAdapter,
+  extractClaudeResultPayload,
   extractOpenCodeFinalResponse,
   extractPiFinalResponse,
   extractPiProviderError,
@@ -31,6 +33,31 @@ for (const provider of providers) {
   assert.equal(typeof adapter.run, "function");
   assert.deepEqual(adapter.supportedExecutionPolicies, supportedExecutionPolicies(provider));
 }
+
+assert.deepEqual(claudeOutputFormatOptions(undefined), {});
+const claudeSchema = {
+  type: "object",
+  properties: { accepted: { type: "boolean" } },
+  required: ["accepted"],
+};
+assert.deepEqual(claudeOutputFormatOptions(claudeSchema), {
+  outputFormat: { type: "json_schema", schema: claudeSchema },
+});
+assert.deepEqual(
+  extractClaudeResultPayload({
+    type: "result",
+    result: '{"accepted":true}',
+    structured_output: { accepted: true },
+  }),
+  { finalResponse: '{"accepted":true}', structured: { accepted: true } },
+);
+assert.deepEqual(
+  extractClaudeResultPayload({
+    type: "result",
+    structured_output: { accepted: false },
+  }),
+  { finalResponse: '{"accepted":false}', structured: { accepted: false } },
+);
 
 assert.deepEqual(supportedExecutionPolicies("codex"), ["read_only", "workspace_write", "full_access"]);
 assert.deepEqual(supportedExecutionPolicies("claude"), ["read_only", "full_access"]);

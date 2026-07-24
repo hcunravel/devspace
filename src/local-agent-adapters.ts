@@ -81,20 +81,26 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
         allowDangerouslySkipPermissions: input.executionPolicy === "full_access",
         env: claudeCommandEnvironment(process.env),
         ...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+        ...(input.abortController ? { abortController: input.abortController } : {}),
+        ...claudeOutputFormatOptions(input.schema),
       },
     });
 
     let providerSessionId = input.providerSessionId ?? null;
     let finalResponse = "";
+    let structured: unknown | undefined;
     const items: unknown[] = [];
     for await (const message of messages) {
       items.push(message);
       const record = message as Record<string, unknown>;
       if (typeof record.session_id === "string") providerSessionId = record.session_id;
-      if (record.type === "result" && typeof record.result === "string") {
-        const resultError = claudeResultError(record);
-        if (resultError) throw new Error(resultError);
-        finalResponse = record.result;
+      if (record.type !== "result") continue;
+      const resultError = claudeResultError(record);
+      if (resultError) throw new Error(resultError);
+      const extracted = extractClaudeResultPayload(record);
+      if (extracted) {
+        finalResponse = extracted.finalResponse;
+        structured = extracted.structured;
       }
     }
 
@@ -104,8 +110,42 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
       providerSessionId,
       finalResponse,
       items,
+      ...(structured !== undefined ? { structured } : {}),
     };
   }
+}
+
+export function claudeOutputFormatOptions(
+  schema: object | undefined,
+): { outputFormat: { type: "json_schema"; schema: Record<string, unknown> } } | Record<string, never> {
+  if (!schema) return {};
+  return {
+    outputFormat: {
+      type: "json_schema",
+      schema: schema as Record<string, unknown>,
+    },
+  };
+}
+
+export function extractClaudeResultPayload(
+  record: Record<string, unknown>,
+): { finalResponse: string; structured?: unknown } | undefined {
+  const hasStructured = Object.prototype.hasOwnProperty.call(record, "structured_output");
+  const structured = hasStructured ? record.structured_output : undefined;
+  const text = typeof record.result === "string" ? record.result : undefined;
+
+  if (hasStructured && structured !== undefined) {
+    return {
+      finalResponse:
+        text && text.trim()
+          ? text
+          : typeof structured === "string"
+            ? structured
+            : JSON.stringify(structured),
+      structured,
+    };
+  }
+  return text === undefined ? undefined : { finalResponse: text };
 }
 
 function claudeResultError(record: Record<string, unknown>): string | undefined {

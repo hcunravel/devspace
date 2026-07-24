@@ -307,6 +307,20 @@ export class LocalAgentStore {
     return this.getRequired(id);
   }
 
+  stopRun(id: string, runId: string | undefined, reason: string): LocalAgentRecord {
+    const now = new Date().toISOString();
+    const result = this.database.sqlite.prepare(
+      `update local_agent_sessions set status = 'stopped', error = ?, updated_at = ?
+       where id = ? and (? is null or run_id = ?) and status in ('starting', 'running')`,
+    ).run(reason, now, id, runId ?? null, runId ?? null);
+    if (result.changes !== 1) {
+      const current = this.getRequired(id);
+      if (current.status === "stopped") return current;
+      throw new Error(`Subagent run conflict while stopping ${id}/${runId ?? "unknown"}.`);
+    }
+    return this.getRequired(id);
+  }
+
   listActive(scope: LocalAgentListScope = {}): LocalAgentRecord[] {
     return this.list(scope).filter((record) => record.status === "starting" || record.status === "running");
   }

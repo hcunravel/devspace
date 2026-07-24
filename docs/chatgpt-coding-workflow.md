@@ -85,6 +85,12 @@ the accepted parts unchanged, re-run the affected verification, and perform
 acceptance only after the revised result is complete. Start a new session when
 the goal or scope materially changes.
 
+Use `resume_subagent` for that focused continuation and `cancel_subagent` when
+an active run should stop. Resume keeps the provider session and defaults to the
+same model, thinking level, and execution policy. Codex and Claude runs may also
+receive an optional JSON Schema; `show_subagent` returns the resulting
+`structuredOutput` alongside the durable text response.
+
 ## Delegated execution policy
 
 Every subagent profile declares `access: read_only`, `workspace_write`, or
@@ -244,6 +250,7 @@ The default compact workflow surface additionally exposes:
 - `get_plan`, `get_goal`
 - `write_workflow_report`, `create_codex_task`, `create_acceptance_report`
 - `check_codex_quota`, `run_subagent_task`, `show_subagent`
+- `resume_subagent`, `cancel_subagent`
 - `commit_accepted_task`
 
 Set `DEVSPACE_WORKFLOW_TOOLS=advanced` only for lifecycle troubleshooting. It

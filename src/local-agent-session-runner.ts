@@ -22,6 +22,7 @@ export interface ScheduledLocalAgentRun {
   agentId: string;
   runId: string;
   prompt: string;
+  schema?: object;
 }
 
 export interface LocalAgentScheduler {
@@ -39,6 +40,7 @@ export interface StartLocalAgentSessionInput {
   executionPolicy?: LocalAgentExecutionPolicy;
   parentAgentId?: string;
   purpose?: LocalAgentRecord["purpose"];
+  schema?: object;
 }
 
 interface LocalAgentSessionRunnerDependencies {
@@ -54,6 +56,7 @@ export class LocalAgentSessionRunner {
   private readonly loadProfiles: typeof loadLocalAgentProfiles;
   private readonly runProvider: NonNullable<LocalAgentSessionRunnerDependencies["runProvider"]>;
   private readonly assertProviderAvailable: NonNullable<LocalAgentSessionRunnerDependencies["assertProviderAvailable"]>;
+  private readonly activeRuns = new Map<string, AbortController>();
 
   constructor(
     private readonly config: ServerConfig,
@@ -74,6 +77,7 @@ export class LocalAgentSessionRunner {
         agentId: prepared.id,
         runId: prepared.runId!,
         prompt: input.prompt,
+        schema: input.schema,
       });
       return prepared;
     } catch (error) {
@@ -92,6 +96,7 @@ export class LocalAgentSessionRunner {
     agentId: string;
     runId: string;
     prompt: string;
+    schema?: object;
     schedulerKind: LocalAgentSchedulerKind;
     schedulerHandle: string;
   }): Promise<LocalAgentRecord> {
@@ -108,6 +113,9 @@ export class LocalAgentSessionRunner {
       store.close();
     }
 
+    const controller = new AbortController();
+    const activeKey = runKey(record.id, input.runId);
+    this.activeRuns.set(activeKey, controller);
     try {
       const profiles = await this.loadProfiles(this.config, record.workspaceRoot);
       const profile = profiles.find((candidate) => candidate.name === record.profileName);
@@ -122,12 +130,16 @@ export class LocalAgentSessionRunner {
         executionPolicy: record.executionPolicy,
         model: record.model ?? profile?.model,
         thinking: record.thinking ?? profile?.thinking,
+        schema: input.schema,
+        abortController: controller,
       });
       const completionStore = new LocalAgentStore(this.config.stateDir);
       try {
         return completionStore.completeRun(record.id, input.runId, {
           providerSessionId: result.providerSessionId ?? undefined,
-          latestResponse: result.finalResponse,
+          latestResponse: result.structured === undefined
+            ? result.finalResponse
+            : JSON.stringify(result.structured),
         });
       } finally {
         completionStore.close();
@@ -135,10 +147,42 @@ export class LocalAgentSessionRunner {
     } catch (error) {
       const failureStore = new LocalAgentStore(this.config.stateDir);
       try {
+        const current = failureStore.get(record.id);
+        if (current?.status === "stopped") return current;
         return failureStore.failRun(record.id, input.runId, errorMessage(error));
       } finally {
         failureStore.close();
       }
+    } finally {
+      this.activeRuns.delete(activeKey);
+    }
+  }
+
+  cancel(idOrPrefix: string): LocalAgentRecord {
+    const store = new LocalAgentStore(this.config.stateDir);
+    try {
+      const record = store.get(idOrPrefix);
+      if (!record) throw new Error(`Unknown subagent id: ${idOrPrefix}`);
+      if (record.status !== "starting" && record.status !== "running") return record;
+
+      if (record.runId) {
+        this.activeRuns.get(runKey(record.id, record.runId))?.abort(
+          new Error("Subagent run cancelled by user."),
+        );
+      }
+      if (record.schedulerKind === "detached") {
+        const pid = Number(record.schedulerHandle);
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // The detached worker may already have exited.
+          }
+        }
+      }
+      return store.stopRun(record.id, record.runId, "Cancelled by user.");
+    } finally {
+      store.close();
     }
   }
 
@@ -238,4 +282,8 @@ function readProvider(value: string): LocalAgentProvider {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function runKey(agentId: string, runId: string): string {
+  return `${agentId}:${runId}`;
 }

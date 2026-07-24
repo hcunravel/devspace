@@ -127,6 +127,66 @@ try {
   recoveryStore.close();
   assert.equal(runner.recoverInterruptedInProcess("new-boot")[0]?.status, "error");
   assert.equal(runner.recoverInterruptedDetached((record) => record.id === detached.id ? "dead" : "unknown")[0]?.status, "error");
+
+  const cancellableRunner = new LocalAgentSessionRunner(config, {
+    assertProviderAvailable: () => {},
+    runProvider: async (provider, input) => {
+      await new Promise<void>((resolvePromise) => {
+        input.abortController?.signal.addEventListener("abort", () => resolvePromise(), { once: true });
+      });
+      throw new Error("provider aborted");
+    },
+  });
+  let cancellableRun: ScheduledLocalAgentRun | undefined;
+  const cancellable = await cancellableRunner.start({
+    workspaceRoot,
+    target: "reviewer",
+    prompt: "wait",
+  }, {
+    kind: "in_process",
+    schedule(run) { cancellableRun = run; },
+  });
+  const executing = cancellableRunner.execute({
+    agentId: cancellableRun!.agentId,
+    runId: cancellableRun!.runId,
+    prompt: cancellableRun!.prompt,
+    schedulerKind: "in_process",
+    schedulerHandle: "boot-cancel",
+  });
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+  const cancelled = cancellableRunner.cancel(cancellable.id);
+  assert.equal(cancelled.status, "stopped");
+  assert.equal((await executing).status, "stopped");
+
+  let structuredRun: ScheduledLocalAgentRun | undefined;
+  const structuredRunner = new LocalAgentSessionRunner(config, {
+    assertProviderAvailable: () => {},
+    runProvider: async (provider) => ({
+      provider,
+      providerSessionId: "structured-session",
+      finalResponse: "{\"ignored\":true}",
+      structured: { accepted: true },
+      items: [],
+    }),
+  });
+  await structuredRunner.start({
+    workspaceRoot,
+    target: cancellable.id,
+    prompt: "continue with schema",
+    schema: { type: "object" },
+  }, {
+    kind: "in_process",
+    schedule(run) { structuredRun = run; },
+  });
+  const structuredResult = await structuredRunner.execute({
+    agentId: structuredRun!.agentId,
+    runId: structuredRun!.runId,
+    prompt: structuredRun!.prompt,
+    schema: structuredRun!.schema,
+    schedulerKind: "in_process",
+    schedulerHandle: "boot-structured",
+  });
+  assert.equal(structuredResult.latestResponse, '{"accepted":true}');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

@@ -23,6 +23,7 @@ export const TOOL_NAMES = {
   },
   delegation: {
     checkQuota: "check_codex_quota", list: "list_subagents", run: "run_subagent_task", show: "show_subagent",
+    resume: "resume_subagent", cancel: "cancel_subagent",
   },
 } as const;
 
@@ -47,6 +48,8 @@ const compactDelegationTools = new Set<string>([
   TOOL_NAMES.delegation.checkQuota,
   TOOL_NAMES.delegation.run,
   TOOL_NAMES.delegation.show,
+  TOOL_NAMES.delegation.resume,
+  TOOL_NAMES.delegation.cancel,
 ]);
 const entries: ToolCatalogEntry[] = [
   { name: TOOL_NAMES.workspace.open, category: "workspace", enabled: always },

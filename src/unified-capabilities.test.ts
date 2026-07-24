@@ -147,6 +147,8 @@ try {
     "check_codex_quota",
     "run_subagent_task",
     "show_subagent",
+    "resume_subagent",
+    "cancel_subagent",
   ]) {
     assert.ok(toolNames.includes(expected), `missing unified tool: ${expected}`);
   }

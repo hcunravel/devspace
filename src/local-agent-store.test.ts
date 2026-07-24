@@ -46,6 +46,19 @@ try {
   assert.deepEqual(store.list({ workspaceId: "ws_other" }), []);
   assert.deepEqual(store.list({ workspaceRoot: join(root, "other") }), []);
 
+  const cancellable = store.create({
+    workspaceId: "ws_1",
+    workspaceRoot: join(root, "project"),
+    profileName: "reviewer",
+    provider: "codex",
+    executionPolicy: "read_only",
+    runId: "run-cancellable",
+  });
+  store.claimRun(cancellable.id, "run-cancellable", "in_process", "boot-test");
+  const stopped = store.stopRun(cancellable.id, "run-cancellable", "Cancelled by test.");
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.error, "Cancelled by test.");
+
   const otherStore = new LocalAgentStore(root);
   stores.push(otherStore);
   const createdFromOtherStore = otherStore.create({
@@ -63,10 +76,10 @@ try {
   assert.deepEqual(store.listChildren(created.id).map((agent) => agent.id), [createdFromOtherStore.id]);
   assert.deepEqual(
     store.list({ workspaceId: "ws_1" }).map((agent) => agent.id).sort(),
-    [created.id, createdFromOtherStore.id].sort(),
+    [created.id, cancellable.id, createdFromOtherStore.id].sort(),
   );
   const pruned = store.pruneCompleted({ olderThan: new Date(Date.now() + 1_000), maxRecords: 1 });
-  assert.equal(pruned, 1);
+  assert.equal(pruned, 2);
   assert.equal(store.list({ workspaceId: "ws_1" }).length, 1);
 } finally {
   for (const store of stores) {

@@ -15,6 +15,8 @@ export interface LocalAgentRunInput {
   executionPolicy: LocalAgentExecutionPolicy;
   model?: string;
   thinking?: string;
+  schema?: object;
+  abortController?: AbortController;
 }
 
 export interface LocalAgentRunResult {
@@ -22,6 +24,7 @@ export interface LocalAgentRunResult {
   providerSessionId: string | null;
   finalResponse: string;
   items: unknown[];
+  structured?: unknown;
 }
 
 export interface LocalAgentRuntime {
@@ -31,7 +34,10 @@ export interface LocalAgentRuntime {
 
 interface CodexThreadLike {
   readonly id: string | null;
-  run(prompt: string): Promise<RunResult>;
+  run(
+    prompt: string,
+    options?: { outputSchema?: unknown; signal?: AbortSignal },
+  ): Promise<RunResult>;
 }
 
 interface CodexClientLike {
@@ -75,14 +81,29 @@ export class CodexSdkLocalAgentRuntime implements LocalAgentRuntime {
     const thread = input.providerSessionId
       ? this.codex.resumeThread(input.providerSessionId, options)
       : this.codex.startThread(options);
-    const turn = await thread.run(input.prompt);
+    const turnOptions = input.schema || input.abortController
+      ? {
+          ...(input.schema ? { outputSchema: input.schema } : {}),
+          ...(input.abortController ? { signal: input.abortController.signal } : {}),
+        }
+      : undefined;
+    const turn = await thread.run(input.prompt, turnOptions);
 
     return {
       provider: this.provider,
       providerSessionId: thread.id,
       finalResponse: turn.finalResponse,
       items: turn.items,
+      ...(input.schema ? { structured: tryParseJson(turn.finalResponse) } : {}),
     };
+  }
+}
+
+function tryParseJson(text: string): unknown | undefined {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
   }
 }
 

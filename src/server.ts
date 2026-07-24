@@ -568,6 +568,16 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function tryParseStructuredOutput(value: string | undefined): unknown | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function executeDelegatedWorkflow(input: {
   config: ServerConfig;
   runner: LocalAgentSessionRunner;
@@ -588,7 +598,9 @@ async function executeDelegatedWorkflow(input: {
     prompt: input.implementation.prompt,
     schedulerKind: "in_process",
     schedulerHandle: input.bootId,
+    schema: input.implementation.schema,
   });
+  if (implementation.status === "stopped") return;
   if (!input.autoAccept) return;
 
   let acceptanceResponse = implementation.error
@@ -748,6 +760,7 @@ async function runInlineAgent(
     agentId: scheduled.agentId,
     runId: scheduled.runId,
     prompt: scheduled.prompt,
+    schema: scheduled.schema,
     schedulerKind: "in_process",
     schedulerHandle: bootId,
   });
@@ -2623,6 +2636,7 @@ export function createMcpServer(
         allowQuotaRisk: z.boolean().default(false).describe("Explicit user-approved override for CAUTION, BLOCKED, or unavailable Codex quota preflight results."),
         autoAccept: z.boolean().default(true).describe("Automatically run an independent read-only acceptance pass after implementation."),
         maxRepairAttempts: z.number().int().min(0).max(1).default(1).describe("Maximum bounded repair attempts after failed acceptance."),
+        outputSchema: z.record(z.string(), z.unknown()).optional().describe("Optional JSON Schema for provider-native structured output. Supported natively by Codex and Claude."),
       },
       outputSchema: resultOutputSchema({
         agentId: z.string(),
@@ -2640,7 +2654,7 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    async ({ workspaceId, workSessionId, agent, task, prompt, model, thinking, executionPolicy, allowQuotaRisk, autoAccept, maxRepairAttempts }) => {
+    async ({ workspaceId, workSessionId, agent, task, prompt, model, thinking, executionPolicy, allowQuotaRisk, autoAccept, maxRepairAttempts, outputSchema }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const resolvedTask = await resolveSubagentTask({
@@ -2725,6 +2739,7 @@ export function createMcpServer(
         thinking: effectiveThinking,
         executionPolicy: effectivePolicy,
         purpose: "implementation",
+        schema: outputSchema,
       }, {
         kind: "in_process",
         schedule(run) {
@@ -2788,6 +2803,156 @@ export function createMcpServer(
 
   registerAppTool(
     server,
+    TOOL_NAMES.delegation.resume,
+    {
+      title: "Resume subagent",
+      description:
+        "Continue an existing local subagent session with a natural-language instruction. The provider session, model, thinking level, and execution policy are reused unless explicitly overridden.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        workSessionId: z.string().optional().describe("Required when resuming a write-capable agent under a workflow Writer."),
+        agentId: z.string().min(1).describe("Existing subagent id or unique prefix returned by run_subagent_task."),
+        prompt: z.string().min(1).describe("Natural-language continuation instruction."),
+        model: z.string().optional().describe("Optional model override."),
+        thinking: z.string().optional().describe("Optional thinking override."),
+        executionPolicy: z.enum(["read_only", "workspace_write", "full_access"]).optional(),
+        outputSchema: z.record(z.string(), z.unknown()).optional().describe("Optional JSON Schema for provider-native structured output."),
+      },
+      outputSchema: resultOutputSchema({
+        agentId: z.string(),
+        status: z.string(),
+        provider: z.string(),
+        model: z.string().optional(),
+        thinking: z.string().optional(),
+        executionPolicy: z.string(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ workspaceId, workSessionId, agentId, prompt, model, thinking, executionPolicy, outputSchema }) => {
+      const startedAt = performance.now();
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const store = createLocalAgentStore(config);
+      let existing: LocalAgentRecord;
+      try {
+        const found = store.get(agentId);
+        if (!found || found.workspaceRoot !== workspace.root) {
+          throw new Error(`Unknown subagent id for this workspace: ${agentId}`);
+        }
+        existing = found;
+      } finally {
+        store.close();
+      }
+
+      const effectivePolicy = executionPolicy ?? existing.executionPolicy;
+      if (effectivePolicy !== "read_only") {
+        authorizeWorkspaceWrite(config, workspaceId, workSessionId, "delegated");
+      }
+      const record = await localAgentRunner.start({
+        workspaceId,
+        workspaceRoot: workspace.root,
+        target: existing.id,
+        prompt,
+        model,
+        thinking,
+        executionPolicy: effectivePolicy,
+        purpose: existing.purpose,
+        schema: outputSchema,
+      }, {
+        kind: "in_process",
+        schedule(run) {
+          queueMicrotask(() => {
+            void localAgentRunner.execute({
+              agentId: run.agentId,
+              runId: run.runId,
+              prompt: run.prompt,
+              schema: run.schema,
+              schedulerKind: "in_process",
+              schedulerHandle: localAgentBootId,
+            }).catch((error) => {
+              logEvent(config.logging, "error", "resumed_subagent_failed", {
+                agentId: run.agentId,
+                workspaceId,
+                error: errorMessage(error),
+              });
+            });
+          });
+        },
+      });
+      const result = [
+        `Resumed subagent: ${formatLocalAgentLine(record)}`,
+        `Show result: show_subagent agentId=${record.id}`,
+      ].join("\n");
+      logToolCall(config, {
+        tool: TOOL_NAMES.delegation.resume,
+        workspaceId,
+        path: record.id,
+        success: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          agentId: record.id,
+          status: record.status,
+          provider: record.provider,
+          model: record.model,
+          thinking: record.thinking,
+          executionPolicy: record.executionPolicy,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    TOOL_NAMES.delegation.cancel,
+    {
+      title: "Cancel subagent",
+      description:
+        "Cancel a starting or running local subagent. Codex and Claude receive an abort signal; detached workers also receive SIGTERM. Completed sessions are returned unchanged.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        agentId: z.string().min(1).describe("Subagent id or unique prefix."),
+      },
+      outputSchema: resultOutputSchema({
+        agentId: z.string(),
+        status: z.string(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ workspaceId, agentId }) => {
+      const startedAt = performance.now();
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const store = createLocalAgentStore(config);
+      try {
+        const existing = store.get(agentId);
+        if (!existing || existing.workspaceRoot !== workspace.root) {
+          throw new Error(`Unknown subagent id for this workspace: ${agentId}`);
+        }
+      } finally {
+        store.close();
+      }
+      const record = localAgentRunner.cancel(agentId);
+      const result = `Subagent ${record.id}: ${record.status}${record.error ? ` (${record.error})` : ""}`;
+      logToolCall(config, {
+        tool: TOOL_NAMES.delegation.cancel,
+        workspaceId,
+        path: record.id,
+        success: true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return {
+        content: [textBlock(result)],
+        structuredContent: { result, agentId: record.id, status: record.status },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     TOOL_NAMES.delegation.show,
     {
       title: "Show subagent",
@@ -2812,6 +2977,7 @@ export function createMcpServer(
         }),
         finalResponse: z.string().optional(),
         error: z.string().optional(),
+        structuredOutput: z.unknown().optional(),
         children: z.array(z.object({
           id: z.string(),
           status: z.string(),
@@ -2855,6 +3021,7 @@ export function createMcpServer(
           purpose: child.purpose,
           updatedAt: child.updatedAt,
         }));
+        const structuredOutput = tryParseStructuredOutput(record.latestResponse);
         const result = [
           formatLocalAgentLine(record),
           children.length > 0
@@ -2884,6 +3051,7 @@ export function createMcpServer(
             children,
             finalResponse: record.latestResponse,
             error: record.error,
+            structuredOutput,
           },
         };
       } finally {

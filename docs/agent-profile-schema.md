@@ -171,11 +171,15 @@ it does not list profile definitions.
 The full profile body stays out of the model context until DevSpace launches the
 profile.
 
+ChatGPT uses the same durable sessions through `run_subagent_task`,
+`show_subagent`, `resume_subagent`, and `cancel_subagent`. Codex and Claude can
+receive provider-native JSON Schema output requests; other providers continue
+to return text.
+
 ## Current non-goals
 
 - Custom or arbitrary CLI-backed agents.
 - Inferring changed files, tests, or diffs from worker output.
 - Exposing raw provider transcripts by default.
 - Teaching the model provider-specific CLIs.
-- First-class MCP agent tools. Future tools should wrap the same provider
-  adapter registry used by `devspace agents`.
+- Provider-specific cancellation guarantees beyond Codex and Claude.
