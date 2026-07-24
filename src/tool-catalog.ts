@@ -7,6 +7,7 @@ export const TOOL_NAMES = {
   direct: {
     read: "read", write: "write", edit: "edit", grep: "grep", glob: "glob", ls: "ls", shell: "bash",
     applyPatch: "apply_patch", execCommand: "exec_command", writeStdin: "write_stdin", showChanges: "show_changes",
+    downloadArtifact: "download_artifact",
   },
   workflow: {
     runSkill: "run_skill", searchSkills: "search_skills", resolveSkill: "resolve_skill",
@@ -28,7 +29,7 @@ export const TOOL_NAMES = {
 export interface ToolCatalogEntry {
   name: string;
   category: ToolCategory;
-  enabled(config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode">): boolean;
+  enabled(config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">): boolean;
 }
 
 const always = () => true;
@@ -60,6 +61,7 @@ const entries: ToolCatalogEntry[] = [
   { name: TOOL_NAMES.direct.execCommand, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
   { name: TOOL_NAMES.direct.writeStdin, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
   { name: TOOL_NAMES.direct.showChanges, category: "direct", enabled: (config) => config.widgets === "changes" },
+  { name: TOOL_NAMES.direct.downloadArtifact, category: "direct", enabled: (config) => config.artifactsEnabled },
   ...Object.values(TOOL_NAMES.workflow).map((name) => ({
     name,
     category: "workflow" as const,
@@ -81,7 +83,7 @@ export function catalogToolNames(category: ToolCategory): string[] {
 }
 
 export function enabledToolNames(
-  config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode">,
+  config: Pick<ServerConfig, "toolMode" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">,
   category?: ToolCategory,
 ): string[] {
   return entries

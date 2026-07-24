@@ -19,6 +19,8 @@ export interface DevspaceUserConfig {
   inlineOutputCharacters?: number;
   stateDir?: string;
   worktreeRoot?: string;
+  artifactsEnabled?: boolean;
+  artifactMaxFileBytes?: number;
   agentDir?: string;
   subagents?: boolean;
   clientAccess?: {

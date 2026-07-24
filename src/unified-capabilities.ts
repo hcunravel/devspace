@@ -50,7 +50,7 @@ export function directWorkspaceToolsEnabled(config: Pick<ServerConfig, "toolMode
 }
 
 export function unifiedWorkspaceCapabilities(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">,
 ): UnifiedWorkspaceCapabilities {
   return {
     primaryEntryPoint: "devspace-lab",
@@ -73,7 +73,7 @@ export function unifiedWorkspaceCapabilities(
 }
 
 export function unifiedWorkspaceInstruction(
-  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode">,
+  config: Pick<ServerConfig, "toolMode" | "subagents" | "widgets" | "readOnlyLab" | "workflowToolMode" | "artifactsEnabled">,
 ): string {
   const capabilities = unifiedWorkspaceCapabilities(config);
   return [

@@ -38,6 +38,8 @@ const config: ServerConfig = {
   inlineOutputCharacters: 12_000,
   stateDir: join(root, "state"),
   worktreeRoot: join(root, "worktrees"),
+  artifactsEnabled: false,
+  artifactMaxFileBytes: 100 * 1024 * 1024,
   skillsEnabled: true,
   skillPaths: [],
   devspaceSkillsDir: join(root, "skills"),

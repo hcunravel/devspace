@@ -29,7 +29,15 @@ import {
   type ClientAccessConfig,
   type JsonRpcId,
 } from "./client-access.js";
+import {
+  isArtifactDownloadSupportedPlatform,
+  registerArtifactTools,
+} from "./artifact-tools.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+import {
+  createOpenAIIncomingArtifactAdapter,
+  type IncomingArtifactAdapter,
+} from "./incoming-artifacts.js";
 import {
   logEvent,
   requestIp,
@@ -370,12 +378,16 @@ function preparedWorkspaceInstruction(
 }
 
 function serverInstructions(config: ServerConfig): string {
+  const artifactInstruction = config.artifactsEnabled && isArtifactDownloadSupportedPlatform()
+    ? " When the user supplies or generates a file that is not present on the DevSpace host, use download_artifact with its native file value, the existing workspace ID, and a suitable relative destination path. The tool refuses overwrite, traversal, and unsafe parent paths. Never put signed URLs, native file objects, base64 content, or invented host paths in shell commands or logs."
+    : "";
+
   if (config.readOnlyLab) {
     return unifiedWorkspaceInstruction(config);
   }
 
   if (config.toolMode === "codex" && !config.readOnlyLab) {
-    return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per folder with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Keep Product Line, Task, Session, and Skill details internal unless clarification is required. Use ${toolNames.read} for reads, apply_patch for file changes, and exec_command for checks. Follow applicable project instructions.`;
+    return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per folder with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Keep Product Line, Task, Session, and Skill details internal unless clarification is required. Use ${toolNames.read} for reads, apply_patch for file changes, and exec_command for checks. Follow applicable project instructions.${artifactInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -393,7 +405,7 @@ function serverInstructions(config: ServerConfig): string {
       ? " After creating, editing, or overwriting files, call show_changes once after the related file changes are complete so the user can see the aggregate diff."
       : "";
 
-  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}.${showChanges}`;
+  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}.${artifactInstruction}${showChanges}`;
 }
 function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   return {
@@ -1339,6 +1351,7 @@ export function createMcpServer(
   processSessions: ProcessSessionManager,
   localAgentProviders: LocalAgentProviderAvailability[],
   localAgentRuntime?: { bootId: string; runner: LocalAgentSessionRunner },
+  incomingArtifactAdapters: readonly IncomingArtifactAdapter[] = [],
 ): McpServer {
   assertToolCatalogValid();
   const runtime = localAgentRuntime ?? initializeLocalAgentRuntime(config);
@@ -3542,10 +3555,28 @@ export function createMcpServer(
     registerCodexProcessTools(server, config, workspaces, processSessions);
   }
 
+  if (config.artifactsEnabled && isArtifactDownloadSupportedPlatform()) {
+    registerArtifactTools(server, {
+      config,
+      workspaces,
+      incomingArtifactAdapters,
+      registerTool: registerAppTool,
+    });
+  }
+
   return server;
 }
 
-export function createServer(config = loadConfig()): RunningServer {
+export interface CreateServerOptions {
+  incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
+}
+
+export function createServer(
+  config = loadConfig(),
+  options: CreateServerOptions = {},
+): RunningServer {
+  const incomingArtifactAdapters = options.incomingArtifactAdapters
+    ?? [createOpenAIIncomingArtifactAdapter()];
   const allowedHosts = config.allowedHosts.includes("*")
     ? undefined
     : Array.from(new Set([config.host, ...config.allowedHosts]));
@@ -3819,6 +3850,7 @@ export function createServer(config = loadConfig()): RunningServer {
           processSessions,
           localAgentProviders,
           localAgentRuntime,
+          incomingArtifactAdapters,
         );
         await server.connect(transport);
       } else {
@@ -3877,6 +3909,12 @@ if (await isMainModule()) {
     console.log(`request logging: ${config.logging.requests ? "enabled" : "disabled"}`);
     console.log(`asset logging: ${config.logging.assets ? "enabled" : "disabled"}`);
     console.log(`trust proxy: ${config.logging.trustProxy ? "enabled" : "disabled"}`);
+    const artifactDownloadStatus = !config.artifactsEnabled
+      ? "disabled"
+      : isArtifactDownloadSupportedPlatform()
+        ? "enabled"
+        : `unsupported on ${process.platform}`;
+    console.log(`native artifact download: ${artifactDownloadStatus}`);
     if (config.subagents) {
       console.log(`subagent providers: ${formatLocalAgentProviderAvailabilitySummary(localAgentProviders)}`);
     }
