@@ -154,6 +154,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       port,
       allowedRoots,
       publicBaseUrl,
+      widgets: files.config.widgets ?? "changes",
       inlineOutputCharacters: files.config.inlineOutputCharacters,
       subagents: resolveSubagentsFlag(files.config),
     };
@@ -171,6 +172,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       ...seededSkillPaths.map((path) => `Default skill: ${path}`),
       `Local MCP URL: http://${config.host}:${config.port}/mcp`,
       ...(publicBaseUrl ? [`Public MCP URL: ${publicBaseUrl}/mcp`] : []),
+      `UI widgets: ${config.widgets} (owner setting)`,
     ];
     prompts.note(lines.join("\n"), "DevSpace configured");
     prompts.note(
@@ -213,7 +215,14 @@ async function serve(): Promise<void> {
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`allowed hosts: ${config.allowedHosts.join(", ")}`);
+    console.log(`widgets: ${config.widgets}`);
     console.log(`inline output characters: ${config.inlineOutputCharacters}`);
+    console.log(
+      `client access: ${config.clientAccess.mode}` +
+        (config.clientAccess.deniedClients.length > 0
+          ? ` deny=${config.clientAccess.deniedClients.join(",")}`
+          : ""),
+    );
     if (config.allowedHosts.includes("*")) {
       console.warn("warning: Host header allowlist is disabled because DEVSPACE_ALLOWED_HOSTS=*");
     }
@@ -263,7 +272,14 @@ async function runDoctor(): Promise<void> {
     console.log(`Public MCP URL: ${publicMcp}`);
     console.log(`Allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
+    console.log(`Widgets: ${config.widgets}`);
     console.log(`Inline output characters: ${config.inlineOutputCharacters}`);
+    console.log(
+      `Client access: ${config.clientAccess.mode}` +
+        (config.clientAccess.deniedClients.length > 0
+          ? ` deny=${config.clientAccess.deniedClients.join(",")}`
+          : ""),
+    );
     if (config.subagents) {
       console.log(`Subagent providers: ${formatLocalAgentProviderAvailabilitySummary(getLocalAgentProviderAvailabilitySnapshot())}`);
     }
@@ -296,20 +312,28 @@ function runConfigCommand(args: string[]): void {
   if (subcommand !== "set") {
     throw new Error(`Unknown config command: ${subcommand}`);
   }
-  if (key !== "publicBaseUrl") {
-    throw new Error("Only `devspace config set publicBaseUrl <url|null>` is supported right now.");
-  }
-
   const value = rest.join(" ").trim();
-  if (!value) {
-    throw new Error("Missing publicBaseUrl value.");
+  if (key === "publicBaseUrl") {
+    if (!value) throw new Error("Missing publicBaseUrl value.");
+    writeDevspaceConfig({
+      ...files.config,
+      publicBaseUrl: normalizeOptionalPublicBaseUrl(value),
+    });
+    console.log(`Updated ${files.configPath}`);
+    return;
   }
 
-  writeDevspaceConfig({
-    ...files.config,
-    publicBaseUrl: normalizeOptionalPublicBaseUrl(value),
-  });
-  console.log(`Updated ${files.configPath}`);
+  if (key === "widgets") {
+    if (value !== "off" && value !== "changes" && value !== "full") {
+      throw new Error("widgets must be one of: off, changes, full.");
+    }
+    writeDevspaceConfig({ ...files.config, widgets: value });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace and reconnect the MCP App for the UI mode change to take effect.");
+    return;
+  }
+
+  throw new Error("Supported settings: publicBaseUrl <url|null>, widgets <off|changes|full>.");
 }
 
 function publicMcpUrl(publicBaseUrl: string): string {
@@ -336,6 +360,7 @@ function printHelp(): void {
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
+      "  devspace config set widgets <off|changes|full>",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] [--access <policy>] <prompt>",
       "  devspace agents show <id>",

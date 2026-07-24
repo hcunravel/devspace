@@ -24,6 +24,7 @@ npx @waishnav/devspace serve
 npx @waishnav/devspace doctor
 npx @waishnav/devspace config get
 npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
+npx @waishnav/devspace config set widgets changes
 ```
 
 ## Core Environment Variables
@@ -39,6 +40,8 @@ npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 | `DEVSPACE_WORKTREE_ROOT` | Directory for managed Git worktrees. Defaults to `~/.devspace/worktrees`. |
 | `DEVSPACE_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/devspace`. |
 | `DEVSPACE_INLINE_OUTPUT_CHARACTERS` | Maximum characters returned inline for text-heavy tool output. Defaults to `12000`; larger results use a bounded head/tail preview. |
+| `DEVSPACE_CLIENT_ACCESS_MODE` | `off` by default. Set to `enforce` to apply the cooperative client denylist during MCP initialization. |
+| `DEVSPACE_DENIED_CLIENTS` | Comma-separated client identities to deny when enforcement is enabled, for example `codex`. Clients that omit `clientInfo` remain allowed. |
 | `DEVSPACE_WORKFLOW_TOOLS` | `compact` by default; use `advanced` for low-level workflow lifecycle tools. |
 | `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `600000`. |
 | `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `60000`. |
@@ -94,9 +97,12 @@ sessions.
 
 | Value | Behavior |
 | --- | --- |
-| `full` | Default. Widget UI is attached to exposed workspace, file, edit, and shell tools. |
-| `changes` | Enables the aggregate `show_changes` tool and attaches widget UI to `open_workspace` and `show_changes`. |
+| `full` | Widget UI is attached to exposed workspace, file, edit, and shell tools. |
+| `changes` | Default. Enables the aggregate `show_changes` tool and attaches widget UI to `open_workspace` and `show_changes`. |
 | `off` | Disables widget UI. |
+
+The selected mode is persisted in `~/.devspace/config.json`; `DEVSPACE_WIDGETS`
+overrides it for one process.
 
 ## Skills
 

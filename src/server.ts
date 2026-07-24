@@ -22,6 +22,13 @@ import express from "express";
 import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import { applyPatch } from "./apply-patch.js";
+import {
+  evaluateClientAccess,
+  extractDeclaredClient,
+  extractJsonRpcId,
+  type ClientAccessConfig,
+  type JsonRpcId,
+} from "./client-access.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
 import {
   logEvent,
@@ -135,6 +142,12 @@ const DEVSPACE_VERSION = JSON.parse(
   readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
 ) as { version: string };
 const serverConfigs = new WeakMap<McpServer, ServerConfig>();
+function stripAppMeta<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  const { _meta: _discardedMeta, ...nativeValue } = value as Record<string, unknown>;
+  return nativeValue as T;
+}
+
 const registerAppTool = ((server: McpServer, name: string, ...rest: unknown[]) => {
   const config = serverConfigs.get(server);
   if (config && !enabledToolNames(config).includes(name)) return undefined;
@@ -142,6 +155,17 @@ const registerAppTool = ((server: McpServer, name: string, ...rest: unknown[]) =
     const handler = rest.at(-1) as (...args: unknown[]) => unknown;
     rest[rest.length - 1] = async (...args: unknown[]) =>
       boundRegisteredToolResult(await handler(...args), config.inlineOutputCharacters);
+  }
+  if (config?.widgets === "off") {
+    const [definition, handler] = rest as [
+      Record<string, unknown>,
+      (...args: unknown[]) => unknown,
+    ];
+    return (server.registerTool as (...args: unknown[]) => unknown)(
+      name,
+      stripAppMeta(definition),
+      async (...args: unknown[]) => stripAppMeta(await handler(...args)),
+    );
   }
   return (registerExtAppTool as (...args: unknown[]) => unknown)(server, name, ...rest);
 }) as typeof registerExtAppTool;
@@ -458,12 +482,32 @@ function sendJsonRpcError(
   status: number,
   code: number,
   message: string,
+  id: JsonRpcId = null,
 ): void {
   res.status(status).json({
     jsonrpc: "2.0",
     error: { code, message },
-    id: null,
+    id,
   });
+}
+
+export function handleClientAccessInitialize(
+  res: Response,
+  body: unknown,
+  config: ClientAccessConfig,
+) {
+  const declaredClient = extractDeclaredClient(body);
+  const clientAccess = evaluateClientAccess(config, declaredClient);
+  if (!clientAccess.allowed) {
+    sendJsonRpcError(
+      res,
+      403,
+      -32003,
+      "MCP client not allowed",
+      extractJsonRpcId(body),
+    );
+  }
+  return { declaredClient, clientAccess };
 }
 
 function requestLogFields(req: Request, config: ServerConfig): Record<string, unknown> {
@@ -1317,36 +1361,38 @@ export function createMcpServer(
 
   registerWorkflowControlPlaneTools(server, config, workspaces);
 
-  registerAppResource(
-    server,
-    "DevSpace Diff Card",
-    WORKSPACE_APP_URI,
-    {
-      description: "Interactive card for viewing DevSpace file diffs.",
-      _meta: {
-        ui: {
-          csp: appCsp(config),
+  if (config.widgets !== "off") {
+    registerAppResource(
+      server,
+      "DevSpace Diff Card",
+      WORKSPACE_APP_URI,
+      {
+        description: "Interactive card for viewing DevSpace file diffs.",
+        _meta: {
+          ui: {
+            csp: appCsp(config),
+          },
         },
       },
-    },
-    async () => {
-      await assertWorkspaceAppAssets();
-      return {
-        contents: [
-          {
-            uri: WORKSPACE_APP_URI,
-            mimeType: RESOURCE_MIME_TYPE,
-            text: workspaceAppHtml(config),
-            _meta: {
-              ui: {
-                csp: appCsp(config),
+      async () => {
+        await assertWorkspaceAppAssets();
+        return {
+          contents: [
+            {
+              uri: WORKSPACE_APP_URI,
+              mimeType: RESOURCE_MIME_TYPE,
+              text: workspaceAppHtml(config),
+              _meta: {
+                ui: {
+                  csp: appCsp(config),
+                },
               },
             },
-          },
-        ],
-      };
-    },
-  );
+          ],
+        };
+      },
+    );
+  }
 
   registerAppTool(
     server,
@@ -3694,6 +3740,36 @@ export function createServer(config = loadConfig()): RunningServer {
       });
       sendJsonRpcError(res, 401, -32001, "Unauthorized");
       return;
+    }
+
+    if (initializeRequest) {
+      const { declaredClient, clientAccess } = handleClientAccessInitialize(
+        res,
+        req.body,
+        config.clientAccess,
+      );
+      const clientFields = {
+        requestId,
+        clientName: declaredClient?.name,
+        clientTitle: declaredClient?.title,
+        clientVersion: declaredClient?.version,
+        clientIdentities: declaredClient?.identities ?? [],
+        oauthClientIdPrefix: req.auth.clientId?.slice(0, 8),
+        accessMode: config.clientAccess.mode,
+        accessReason: clientAccess.reason,
+        matchedClient: clientAccess.matchedClient,
+        ...requestLogFields(req, config),
+      };
+      logEvent(
+        config.logging,
+        clientAccess.allowed ? "info" : "warn",
+        "mcp_client_observed",
+        clientFields,
+      );
+      if (!clientAccess.allowed) {
+        logEvent(config.logging, "warn", "mcp_client_denied", clientFields);
+        return;
+      }
     }
 
     logEvent(config.logging, "debug", "mcp_request", {

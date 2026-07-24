@@ -14,12 +14,17 @@ export interface DevspaceUserConfig {
   port?: number;
   allowedRoots?: string[];
   publicBaseUrl?: string | null;
+  widgets?: "off" | "changes" | "full";
   allowedHosts?: string[];
   inlineOutputCharacters?: number;
   stateDir?: string;
   worktreeRoot?: string;
   agentDir?: string;
   subagents?: boolean;
+  clientAccess?: {
+    mode?: "off" | "enforce";
+    deniedClients?: string[];
+  };
 }
 
 export interface DevspaceAuthConfig {

@@ -50,6 +50,10 @@ const config: ServerConfig = {
   mcpSessionMax: 128,
   localAgentRetentionDays: 30,
   localAgentMaxRecords: 500,
+  clientAccess: {
+    mode: "off",
+    deniedClients: [],
+  },
   logging: {
     level: "silent",
     format: "json",

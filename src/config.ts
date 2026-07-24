@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
+import type { ClientAccessConfig, ClientAccessMode } from "./client-access.js";
 import type { LoggingConfig, LogFormat, LogLevel } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { DEFAULT_INLINE_OUTPUT_CHARACTERS } from "./tool-output.js";
@@ -37,6 +38,7 @@ export interface ServerConfig {
   mcpSessionMax: number;
   localAgentRetentionDays: number;
   localAgentMaxRecords: number;
+  clientAccess: ClientAccessConfig;
   logging: LoggingConfig;
 }
 
@@ -140,6 +142,24 @@ function parseStringList(value: string | undefined, fallback: string[]): string[
   return entries && entries.length > 0 ? entries : fallback;
 }
 
+function parseClientAccessMode(value: string | undefined): ClientAccessMode {
+  if (value === undefined || value === "off") return "off";
+  if (value === "enforce") return value;
+  throw new Error(`Invalid DEVSPACE_CLIENT_ACCESS_MODE: ${value}`);
+}
+
+function parseClientAccessConfig(
+  env: NodeJS.ProcessEnv,
+  fileConfig: { mode?: ClientAccessMode; deniedClients?: string[] } | undefined,
+): ClientAccessConfig {
+  return {
+    mode: parseClientAccessMode(env.DEVSPACE_CLIENT_ACCESS_MODE ?? fileConfig?.mode),
+    deniedClients: env.DEVSPACE_DENIED_CLIENTS !== undefined
+      ? parseStringList(env.DEVSPACE_DENIED_CLIENTS, [])
+      : [...(fileConfig?.deniedClients ?? [])],
+  };
+}
+
 function parsePositiveInteger(value: string | number | undefined, fallback: number, name: string): number {
   if (value === undefined || value === "") return fallback;
 
@@ -164,8 +184,8 @@ function parseLoggingConfig(env: NodeJS.ProcessEnv): LoggingConfig {
 }
 
 function parseWidgetMode(value: string | undefined): WidgetMode {
-  if (!value || value === "full") return "full";
-  if (value === "off" || value === "changes") return value;
+  if (!value || value === "changes") return "changes";
+  if (value === "off" || value === "full") return value;
 
   throw new Error(`Invalid DEVSPACE_WIDGETS: ${value}`);
 }
@@ -243,7 +263,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     publicBaseUrl,
     toolMode: parseToolMode(env),
     workflowToolMode: parseWorkflowToolMode(env.DEVSPACE_WORKFLOW_TOOLS),
-    widgets: parseWidgetMode(env.DEVSPACE_WIDGETS),
+    widgets: parseWidgetMode(env.DEVSPACE_WIDGETS ?? files.config.widgets),
     inlineOutputCharacters: parsePositiveInteger(
       env.DEVSPACE_INLINE_OUTPUT_CHARACTERS ?? files.config.inlineOutputCharacters,
       DEFAULT_INLINE_OUTPUT_CHARACTERS,
@@ -282,6 +302,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       500,
       "DEVSPACE_AGENT_MAX_RECORDS",
     ),
+    clientAccess: parseClientAccessConfig(env, files.config.clientAccess),
     logging: parseLoggingConfig(env),
   };
 }

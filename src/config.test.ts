@@ -11,7 +11,7 @@ const baseEnv = {
   DEVSPACE_OAUTH_OWNER_TOKEN: "test-owner-token-that-is-long-enough",
 };
 
-assert.equal(loadConfig(baseEnv).widgets, "full");
+assert.equal(loadConfig(baseEnv).widgets, "changes");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "changes" }).widgets, "changes");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "full" }).widgets, "full");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "off" }).widgets, "off");
@@ -36,6 +36,18 @@ assert.equal(loadConfig(baseEnv).mcpSessionCleanupIntervalMs, 60 * 1_000);
 assert.equal(loadConfig(baseEnv).mcpSessionMax, 128);
 assert.equal(loadConfig(baseEnv).localAgentRetentionDays, 30);
 assert.equal(loadConfig(baseEnv).localAgentMaxRecords, 500);
+assert.deepEqual(loadConfig(baseEnv).clientAccess, {
+  mode: "off",
+  deniedClients: [],
+});
+assert.deepEqual(
+  loadConfig({
+    ...baseEnv,
+    DEVSPACE_CLIENT_ACCESS_MODE: "enforce",
+    DEVSPACE_DENIED_CLIENTS: "codex",
+  }).clientAccess,
+  { mode: "enforce", deniedClients: ["codex"] },
+);
 assert.equal(
   loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS: "1234" }).mcpSessionIdleTimeoutMs,
   1234,
@@ -72,6 +84,10 @@ assert.throws(
 assert.throws(
   () => loadConfig({ ...baseEnv, DEVSPACE_INLINE_OUTPUT_CHARACTERS: "0" }),
   /Invalid DEVSPACE_INLINE_OUTPUT_CHARACTERS: 0/,
+);
+assert.throws(
+  () => loadConfig({ ...baseEnv, DEVSPACE_CLIENT_ACCESS_MODE: "audit" }),
+  /Invalid DEVSPACE_CLIENT_ACCESS_MODE: audit/,
 );
 
 assert.deepEqual(loadConfig(baseEnv).logging, {
@@ -175,7 +191,12 @@ writeFileSync(
     port: 8787,
     allowedRoots: [process.cwd()],
     publicBaseUrl: "https://devspace.example.com",
+    widgets: "changes",
     inlineOutputCharacters: 8192,
+    clientAccess: {
+      mode: "enforce",
+      deniedClients: ["codex"],
+    },
   }),
 );
 writeFileSync(
@@ -189,7 +210,16 @@ const fileConfig = loadConfig({ DEVSPACE_CONFIG_DIR: configDir });
 assert.equal(fileConfig.port, 8787);
 assert.equal(fileConfig.oauth.ownerToken, "persisted-owner-token-long-enough");
 assert.equal(fileConfig.publicBaseUrl, "https://devspace.example.com");
+assert.equal(fileConfig.widgets, "changes");
+assert.equal(
+  loadConfig({ DEVSPACE_CONFIG_DIR: configDir, DEVSPACE_WIDGETS: "full" }).widgets,
+  "full",
+);
 assert.equal(fileConfig.inlineOutputCharacters, 8192);
+assert.deepEqual(fileConfig.clientAccess, {
+  mode: "enforce",
+  deniedClients: ["codex"],
+});
 assert.deepEqual(fileConfig.allowedHosts, [
   "localhost",
   "127.0.0.1",
