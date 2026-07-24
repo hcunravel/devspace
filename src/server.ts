@@ -113,6 +113,12 @@ import {
 import { WorkflowQuotaBudgetStore } from "./workflow-quota-budget-store.js";
 import { WorkflowRunStore } from "./workflow-run-store.js";
 import {
+  classifyWorkflowError,
+  formatStructuredWorkflowError,
+  withAutomaticRecovery,
+  WorkflowError,
+} from "./workflow-errors.js";
+import {
   buildSubagentTaskPrompt,
   resolveSubagentTask,
 } from "./subagent-workflow.js";
@@ -167,8 +173,28 @@ const registerAppTool = ((server: McpServer, name: string, ...rest: unknown[]) =
   if (config && !enabledToolNames(config).includes(name)) return undefined;
   if (config && typeof rest.at(-1) === "function") {
     const handler = rest.at(-1) as (...args: unknown[]) => unknown;
-    rest[rest.length - 1] = async (...args: unknown[]) =>
-      boundRegisteredToolResult(await handler(...args), config.inlineOutputCharacters);
+    rest[rest.length - 1] = async (...args: unknown[]) => {
+      try {
+        return boundRegisteredToolResult(
+          await handler(...args),
+          config.inlineOutputCharacters,
+        );
+      } catch (error) {
+        const structured = classifyWorkflowError(error).toJSON();
+        logEvent(config.logging, "warn", "structured_tool_error", {
+          tool: name,
+          ...structured,
+        });
+        return boundRegisteredToolResult({
+          content: [textBlock(formatStructuredWorkflowError(error))],
+          isError: true,
+          structuredContent: {
+            result: formatStructuredWorkflowError(error),
+            error: structured,
+          },
+        }, config.inlineOutputCharacters);
+      }
+    };
   }
   if (config?.widgets === "off") {
     const [definition, handler] = rest as [
@@ -454,6 +480,13 @@ function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
     inlineOutputCharacters: z.number().int().nonnegative().optional(),
     inlineOutputTruncated: z.boolean().optional(),
     omittedOutputCharacters: z.number().int().nonnegative().optional(),
+    error: z.object({
+      code: z.string(),
+      message: z.string(),
+      retryable: z.boolean(),
+      recoveryAction: z.string(),
+      details: z.record(z.string(), z.unknown()).optional(),
+    }).optional(),
     ...extra,
   };
 }
@@ -659,27 +692,48 @@ async function executeDelegatedWorkflow(input: {
     }
 
     let acceptance: LocalAgentRecord;
+    let acceptanceRecoveries: string[] = [];
     try {
-      acceptance = await runInlineAgent(input.runner, input.bootId, {
-        workspaceId: input.workspaceId,
-        workspaceRoot: input.workspaceRoot,
-        target: "codex-qa-tester",
-        prompt: buildAcceptancePrompt({
-          taskRelativePath: input.taskRelativePath,
-          implementationResponse: implementation.latestResponse,
-        }),
-        model: acceptanceModel,
-        thinking: acceptanceThinking,
-        executionPolicy: "read_only",
-        parentAgentId: input.implementation.agentId,
-        purpose: "acceptance",
+      const recovered = await withAutomaticRecovery(() => runInlineAgent(
+        input.runner,
+        input.bootId,
+        {
+          workspaceId: input.workspaceId,
+          workspaceRoot: input.workspaceRoot,
+          target: "codex-qa-tester",
+          prompt: buildAcceptancePrompt({
+            taskRelativePath: input.taskRelativePath,
+            implementationResponse: implementation.latestResponse,
+          }),
+          model: acceptanceModel,
+          thinking: acceptanceThinking,
+          executionPolicy: "read_only",
+          parentAgentId: input.implementation.agentId,
+          purpose: "acceptance",
+        },
+      ), {
+        maxRetries: 1,
+        onRetry(error, attempt) {
+          logEvent(input.config.logging, "warn", "workflow_auto_recovery", {
+            stage: "acceptance",
+            attempt,
+            ...error,
+          });
+        },
       });
+      acceptance = recovered.value;
+      acceptanceRecoveries = recovered.recoveries.map(
+        (error) => `${error.code} -> ${error.recoveryAction}`,
+      );
     } catch (error) {
-      acceptanceResponse = `Acceptance agent failed to start: ${errorMessage(error)}\nACCEPTANCE: FAIL`;
+      acceptanceResponse = `${formatStructuredWorkflowError(error)}\nAcceptance agent was not recovered.\nACCEPTANCE: FAIL`;
       verdict = "FAIL";
       break;
     }
     acceptanceResponse = acceptance.latestResponse ?? acceptance.error ?? "Acceptance agent returned no result.";
+    if (acceptanceRecoveries.length > 0) {
+      acceptanceResponse += `\n\nAutomatic recovery: ${acceptanceRecoveries.join(", ")}`;
+    }
     verdict = acceptance.error ? "FAIL" : parseAcceptanceVerdict(acceptanceResponse);
     if (verdict === "PASS" || repairAttempts >= input.maxRepairAttempts) break;
 
@@ -2857,11 +2911,26 @@ export function createMcpServer(
           quotaAssessment = preflight.assessment;
           quotaReused = preflight.reused;
           if (quotaAssessment.verdict !== "READY" && !allowQuotaRisk) {
-            throw new Error([
-              formatCodexWorkflowBudget(quotaAssessment),
-              "Codex worker was not started.",
-              "Ask the user to wait for reset, lower model/thinking, split the task, or explicitly approve allowQuotaRisk=true.",
-            ].join("\n"));
+            throw new WorkflowError({
+              code: quotaAssessment.verdict === "UNAVAILABLE"
+                ? "QUOTA_UNAVAILABLE"
+                : "QUOTA_BLOCKED",
+              message: [
+                formatCodexWorkflowBudget(quotaAssessment),
+                "Codex worker was not started.",
+                "Wait for reset, lower model/thinking, split the task, or explicitly approve allowQuotaRisk=true.",
+              ].join("\n"),
+              retryable: false,
+              recoveryAction: quotaAssessment.verdict === "CAUTION"
+                ? "SPLIT_TASK"
+                : quotaAssessment.verdict === "BLOCKED"
+                  ? "WAIT_FOR_QUOTA"
+                  : "MANUAL_REVIEW",
+              details: {
+                verdict: quotaAssessment.verdict,
+                task: resolvedTask.relativePath,
+              },
+            });
           }
         }
 

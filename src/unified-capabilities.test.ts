@@ -217,8 +217,16 @@ try {
     name: "start_work_session",
     arguments: { taskId: String(task.id), workspaceId, mode: "writer" },
   }));
-  const unownedWrite = await callExpectError("write", { workspaceId, path: "unowned.txt", content: "blocked\n" });
-  assert.match(unownedWrite, /active workflow Writer/);
+  const unownedWriteResult = await client.callTool({
+    name: "write",
+    arguments: { workspaceId, path: "unowned.txt", content: "blocked\n" },
+  });
+  assert.equal(unownedWriteResult.isError, true);
+  assert.match(resultText(unownedWriteResult), /active workflow Writer/);
+  assert.equal(
+    ((unownedWriteResult.structuredContent as Record<string, unknown>).error as Record<string, unknown>).code,
+    "WRITER_REQUIRED",
+  );
   const ownedWrite = await client.callTool({
     name: "write", arguments: { workspaceId, workSessionId: String(workSession.id), path: "owned.txt", content: "ok\n" },
   });

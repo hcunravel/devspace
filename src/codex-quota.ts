@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { withAutomaticRecovery } from "./workflow-errors.js";
 
 export interface RateLimitWindow {
   usedPercent: number;
@@ -490,8 +491,20 @@ export async function checkCodexWorkflowBudget(input: {
   command?: string;
 }): Promise<CodexWorkflowBudgetAssessment> {
   try {
-    const snapshot = await readCodexRateLimits({ command: input.command });
-    return assessCodexWorkflowBudget({ ...input, snapshot });
+    const recovered = await withAutomaticRecovery(
+      () => readCodexRateLimits({ command: input.command }),
+      { maxRetries: 1, delayMs: 100 },
+    );
+    const assessment = assessCodexWorkflowBudget({
+      ...input,
+      snapshot: recovered.value,
+    });
+    if (recovered.recoveries.length > 0) {
+      assessment.reasons.push(
+        `Live quota read recovered after ${recovered.recoveries.length} transient failure(s).`,
+      );
+    }
+    return assessment;
   } catch (error) {
     return {
       verdict: "UNAVAILABLE",
@@ -609,8 +622,17 @@ export async function checkCodexQuota(input: {
 }): Promise<CodexQuotaAssessment> {
   const demand = estimateCodexTaskDemand(input);
   try {
-    const snapshot = await readCodexRateLimits({ command: input.command });
-    return assessCodexQuota({ ...input, snapshot });
+    const recovered = await withAutomaticRecovery(
+      () => readCodexRateLimits({ command: input.command }),
+      { maxRetries: 1, delayMs: 100 },
+    );
+    const assessment = assessCodexQuota({ ...input, snapshot: recovered.value });
+    if (recovered.recoveries.length > 0) {
+      assessment.reasons.push(
+        `Live quota read recovered after ${recovered.recoveries.length} transient failure(s).`,
+      );
+    }
+    return assessment;
   } catch (error) {
     return {
       verdict: "UNAVAILABLE",

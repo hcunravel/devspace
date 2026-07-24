@@ -16,6 +16,7 @@ import {
   WorkflowRunStore,
   type WorkflowRun,
 } from "./workflow-run-store.js";
+import { WorkflowError } from "./workflow-errors.js";
 
 export interface FinishWorkflowTaskInput {
   stateDir: string;
@@ -89,9 +90,12 @@ export async function finishWorkflowTask(
     if (!session) throw new Error("An active Writer Session is required to finish a Task.");
     let run = store.getByWorkSession(input.workSessionId);
     if (!run) {
-      throw new Error(
-        "No Workflow Run baseline exists for this Writer Session. Re-open or resume the Task before finishing it.",
-      );
+      throw new WorkflowError({
+        code: "WORKFLOW_BASELINE_MISSING",
+        message: "No Workflow Run baseline exists for this Writer Session. Re-open or resume the Task before finishing it.",
+        retryable: false,
+        recoveryAction: "REOPEN_WORKSPACE",
+      });
     }
     if (run.workspaceRoot !== input.workspaceRoot) {
       throw new Error("Workflow Run does not belong to the opened Workspace root.");
@@ -139,7 +143,13 @@ export async function finishWorkflowTask(
       store.transition(run.id, "failed", {
         payload: { stage: "acceptance_report", error: errorMessage(error) },
       });
-      throw error;
+      throw new WorkflowError({
+        code: "ACCEPTANCE_FAILED",
+        message: `Acceptance report failed: ${errorMessage(error)}`,
+        retryable: false,
+        recoveryAction: "REVIEW_ACCEPTANCE",
+        details: { changedFiles },
+      }, error instanceof Error ? { cause: error } : undefined);
     }
 
     if (verdict !== "PASS") {
@@ -193,7 +203,13 @@ export async function finishWorkflowTask(
         },
         "accepted_commit_failed",
       );
-      throw error;
+      throw new WorkflowError({
+        code: "COMMIT_FAILED",
+        message: `Accepted commit failed: ${errorMessage(error)}`,
+        retryable: false,
+        recoveryAction: "MANUAL_REVIEW",
+        details: { reportPath, changedFiles },
+      }, error instanceof Error ? { cause: error } : undefined);
     }
 
     if (!commit.committed) {
