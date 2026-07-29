@@ -71,6 +71,7 @@ import {
 } from "./tool-output.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, type LoadedAgentsFile, WorkspaceRegistry } from "./workspaces.js";
+import { registerSpeakingTools } from "./speaking-tools.js";
 import {
   isLocalAgentProvider,
   summarizeLocalAgentProfile,
@@ -534,6 +535,7 @@ const workspaceLocalAgentOutputSchema = z.object({
 const workspaceCapabilitiesOutputSchema = z.object({
   primaryEntryPoint: z.literal("devspace-lab"),
   directTools: z.array(z.string()),
+  applicationTools: z.array(z.string()),
   workflowTools: z.array(z.string()),
   executionModes: z.array(z.object({
     name: z.string(),
@@ -2057,6 +2059,11 @@ export function createMcpServer(
   serverConfigs.set(server, config);
 
   registerWorkflowControlPlaneTools(server, config, workspaces);
+  registerSpeakingTools(server, {
+    config,
+    workspaces,
+    registerTool: registerAppTool,
+  });
 
   if (config.widgets !== "off") {
     registerAppResource(

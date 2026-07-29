@@ -71,6 +71,10 @@ const config: ServerConfig = {
 assert.equal(directWorkspaceToolsEnabled(config), true);
 const capabilities = unifiedWorkspaceCapabilities(config);
 assert.deepEqual(capabilities.directTools, ["read", "edit", "write", "bash", "grep", "glob", "ls"]);
+assert.deepEqual(capabilities.applicationTools, [
+  "get_speaking_brief",
+  "record_speaking_session",
+]);
 assert.equal(capabilities.delegation.explicitOnly, false);
 assert.equal(capabilities.delegation.automatic, true);
 assert.equal(capabilities.delegation.providersEnabled, false);
@@ -139,6 +143,8 @@ try {
     "edit",
     "write",
     "bash",
+    "get_speaking_brief",
+    "record_speaking_session",
     "get_plan",
     "update_plan",
     "prepare_work",
@@ -180,6 +186,10 @@ try {
   const workspaceId = String(openedStructured.workspaceId);
   const openedCapabilities = openedStructured.capabilities as UnifiedCapabilityResult;
   assert.deepEqual(openedCapabilities.directTools, capabilities.directTools);
+  assert.deepEqual(
+    openedCapabilities.applicationTools,
+    capabilities.applicationTools,
+  );
   assert.equal(openedCapabilities.delegation.explicitOnly, false);
   assert.equal(openedCapabilities.delegation.automatic, true);
   const preparation = openedStructured.preparation as Record<string, unknown>;
@@ -418,6 +428,7 @@ for (const toolMode of ["minimal", "codex"] as const) {
 
 interface UnifiedCapabilityResult {
   directTools: string[];
+  applicationTools: string[];
   delegation: {
     explicitOnly: boolean;
     automatic: boolean;

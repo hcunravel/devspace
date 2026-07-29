@@ -141,6 +141,24 @@ DevSpace gives ChatGPT tools to:
 - discover local agent skills from your skill folders
 - show tool cards and optional change summaries in ChatGPT Apps-compatible hosts
 
+### Local English speaking bridge
+
+This lab build also exposes two application tools for the approved
+`ai-agent` checkout:
+
+- `get_speaking_brief` loads a compact `speaking-brief/v1` with the learner's
+  latest weaknesses, review targets, session plan, and complete coach prompt.
+- `record_speaking_session` passes one `speaking-session/v1` report to the
+  deterministic local learning CLI. It accepts no arbitrary path or command;
+  the existing engine owns strict validation, duplicate rejection, atomic
+  replacement, and timestamped backup.
+
+Open the `ai-agent` workspace once in each new ChatGPT chat. Call
+`get_speaking_brief` before entering Voice, leave Voice after generating the
+feedback report, and then call `record_speaking_session`. This two-boundary flow
+is required while GPT-Live cannot invoke connected apps during the live audio
+conversation.
+
 ## Mental Model
 
 DevSpace is remote access to selected local folders.

@@ -1,6 +1,11 @@
 import type { ServerConfig } from "./config.js";
 
-export type ToolCategory = "workspace" | "direct" | "workflow" | "delegation";
+export type ToolCategory =
+  | "workspace"
+  | "direct"
+  | "application"
+  | "workflow"
+  | "delegation";
 
 export const TOOL_NAMES = {
   workspace: { open: "open_workspace" },
@@ -8,6 +13,10 @@ export const TOOL_NAMES = {
     read: "read", write: "write", edit: "edit", grep: "grep", glob: "glob", ls: "ls", shell: "bash",
     applyPatch: "apply_patch", execCommand: "exec_command", writeStdin: "write_stdin", showChanges: "show_changes",
     downloadArtifact: "download_artifact",
+  },
+  application: {
+    getSpeakingBrief: "get_speaking_brief",
+    recordSpeakingSession: "record_speaking_session",
   },
   workflow: {
     runSkill: "run_skill", searchSkills: "search_skills", resolveSkill: "resolve_skill",
@@ -69,6 +78,11 @@ const entries: ToolCatalogEntry[] = [
   { name: TOOL_NAMES.direct.writeStdin, category: "direct", enabled: (config) => config.toolMode === "codex" && !config.readOnlyLab },
   { name: TOOL_NAMES.direct.showChanges, category: "direct", enabled: (config) => config.widgets === "changes" },
   { name: TOOL_NAMES.direct.downloadArtifact, category: "direct", enabled: (config) => config.artifactsEnabled },
+  ...Object.values(TOOL_NAMES.application).map((name) => ({
+    name,
+    category: "application" as const,
+    enabled: always,
+  })),
   ...Object.values(TOOL_NAMES.workflow).map((name) => ({
     name,
     category: "workflow" as const,
