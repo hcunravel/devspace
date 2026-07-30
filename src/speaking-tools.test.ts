@@ -34,7 +34,7 @@ await writeFile(
     "import json",
     "import sys",
     "if 'speaking-brief' in sys.argv:",
-    "    print(json.dumps({'schema_version': 'speaking-brief/v1'}))",
+    "    print(json.dumps({'schema_version': 'speaking-brief/v2'}))",
     "else:",
     "    report = json.load(sys.stdin)",
     "    print(json.dumps({'imported': True, 'session_id': report['session_id']}))",
@@ -63,8 +63,16 @@ try {
   const fakeRunner = async (input: SpeakingCliInput) => {
     calls.push(input);
     return input.command === "brief"
-      ? { schema_version: "speaking-brief/v1", coach_prompt: "Coach me." }
-      : { imported: true, session_id: input.report?.session_id };
+      ? { schema_version: "speaking-brief/v2", coach_prompt: "Coach me." }
+      : input.report?.session_id === "s-retry"
+        ? {
+            imported: false,
+            status: "already_recorded",
+            already_recorded: true,
+            safe_to_close: true,
+            session_id: "s-test",
+          }
+        : { imported: true, session_id: input.report?.session_id };
   };
 
   const brief = await getSpeakingBrief(
@@ -72,14 +80,14 @@ try {
     workspace.id,
     fakeRunner,
   );
-  assert.equal(brief.schema_version, "speaking-brief/v1");
+  assert.equal(brief.schema_version, "speaking-brief/v2");
   assert.equal(calls[0]?.command, "brief");
   assert.equal(calls[0]?.workspaceRoot, realRoot);
   assert.equal(calls[0]?.cliPath, realCliPath);
   assert.equal(calls[0]?.projectPath, realProjectPath);
 
   const report = {
-    schema_version: "speaking-session/v1",
+    schema_version: "speaking-session/v2",
     session_id: "s-test",
   };
   const receipt = await recordSpeakingSession(
@@ -91,6 +99,23 @@ try {
   assert.equal(receipt.imported, true);
   assert.equal(calls[1]?.command, "record");
   assert.deepEqual(calls[1]?.report, report);
+
+  const legacyReceipt = await recordSpeakingSession(
+    workspaces,
+    workspace.id,
+    { schema_version: "speaking-session/v1", session_id: "s-legacy" },
+    fakeRunner,
+  );
+  assert.equal(legacyReceipt.imported, true);
+
+  const retryReceipt = await recordSpeakingSession(
+    workspaces,
+    workspace.id,
+    { schema_version: "speaking-session/v2", session_id: "s-retry" },
+    fakeRunner,
+  );
+  assert.equal(retryReceipt.status, "already_recorded");
+  assert.equal(retryReceipt.safe_to_close, true);
 
   const mcpServer = new McpServer({
     name: "speaking-tools-test",
@@ -138,7 +163,7 @@ try {
           data: { schema_version: string };
         }
       ).data.schema_version,
-      "speaking-brief/v1",
+      "speaking-brief/v2",
     );
 
     const mcpReceipt = await mcpClient.callTool({
@@ -153,6 +178,35 @@ try {
       ).data.session_id,
       "s-test",
     );
+
+    const mcpRetryReceipt = await mcpClient.callTool({
+      name: "record_speaking_session",
+      arguments: {
+        workspaceId: workspace.id,
+        report: {
+          schema_version: "speaking-session/v2",
+          session_id: "s-retry",
+        },
+      },
+    });
+    assert.deepEqual(
+      (
+        mcpRetryReceipt.structuredContent as {
+          data: {
+            status: string;
+            already_recorded: boolean;
+            safe_to_close: boolean;
+          };
+        }
+      ).data,
+      {
+        imported: false,
+        status: "already_recorded",
+        already_recorded: true,
+        safe_to_close: true,
+        session_id: "s-test",
+      },
+    );
   } finally {
     await mcpClient.close();
     await mcpServer.close();
@@ -166,9 +220,9 @@ try {
         { schema_version: "wrong" },
         fakeRunner,
       ),
-    /speaking-session\/v1/,
+    /speaking-session\/v2 or speaking-session\/v1/,
   );
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 7);
 
   const realBrief = await runSpeakingCli({
     command: "brief",
@@ -176,7 +230,7 @@ try {
     cliPath,
     projectPath,
   });
-  assert.equal(realBrief.schema_version, "speaking-brief/v1");
+  assert.equal(realBrief.schema_version, "speaking-brief/v2");
 
   const realReceipt = await runSpeakingCli({
     command: "record",

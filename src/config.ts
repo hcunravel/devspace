@@ -305,7 +305,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     readOnlyLab: parseBoolean(env.DEVSPACE_READ_ONLY_LAB),
     mcpSessionIdleTimeoutMs: parsePositiveInteger(
       env.DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS,
-      10 * 60 * 1_000,
+      90 * 60 * 1_000,
       "DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS",
     ),
     mcpSessionCleanupIntervalMs: parsePositiveInteger(

@@ -43,7 +43,7 @@ npx @waishnav/devspace config set widgets changes
 | `DEVSPACE_CLIENT_ACCESS_MODE` | `off` by default. Set to `enforce` to apply the cooperative client denylist during MCP initialization. |
 | `DEVSPACE_DENIED_CLIENTS` | Comma-separated client identities to deny when enforcement is enabled, for example `codex`. Clients that omit `clientInfo` remain allowed. |
 | `DEVSPACE_WORKFLOW_TOOLS` | `compact` by default; use `advanced` for low-level workflow lifecycle tools. |
-| `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `600000`. |
+| `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `5400000` (90 minutes). |
 | `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `60000`. |
 | `DEVSPACE_MCP_SESSION_MAX` | Hard cap for active MCP transports. Defaults to `128`. |
 | `DEVSPACE_AGENT_RETENTION_DAYS` | Terminal local-agent record retention. Defaults to `30`. |

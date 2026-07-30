@@ -146,12 +146,12 @@ DevSpace gives ChatGPT tools to:
 This lab build also exposes two application tools for the approved
 `ai-agent` checkout:
 
-- `get_speaking_brief` loads a compact `speaking-brief/v1` with the learner's
+- `get_speaking_brief` loads a compact `speaking-brief/v2` with the learner's
   latest weaknesses, review targets, session plan, and complete coach prompt.
-- `record_speaking_session` passes one `speaking-session/v1` report to the
-  deterministic local learning CLI. It accepts no arbitrary path or command;
-  the existing engine owns strict validation, duplicate rejection, atomic
-  replacement, and timestamped backup.
+- `record_speaking_session` passes one `speaking-session/v2` report (or a
+  compatible old v1 report) to the deterministic local learning CLI. It accepts
+  no arbitrary path or command; the engine owns strict validation, idempotent
+  retry handling, atomic file replacement, and timestamped backup.
 
 Open the `ai-agent` workspace once in each new ChatGPT chat. Call
 `get_speaking_brief` before entering Voice, leave Voice after generating the

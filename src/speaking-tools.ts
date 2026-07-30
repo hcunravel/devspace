@@ -74,7 +74,7 @@ export function registerSpeakingTools(
     {
       title: "Load English speaking brief",
       description:
-        "Load a compact speaking-brief/v1 from the fixed English speaking project inside an already-open ai-agent checkout. Use it before starting a fresh GPT-Live conversation so the coach receives the learner's latest weaknesses, review targets, and complete session prompt. This tool never writes learning state.",
+        "Load a compact speaking-brief/v2 from the fixed English speaking project inside an already-open ai-agent checkout. Use it before starting a fresh GPT-Live conversation so the coach receives the learner's latest weaknesses, review targets, and complete session prompt. This tool never writes learning state.",
       inputSchema: {
         workspaceId: z
           .string()
@@ -105,7 +105,7 @@ export function registerSpeakingTools(
     {
       title: "Record English speaking session",
       description:
-        "Validate and import exactly one speaking-session/v1 report into the fixed English speaking project inside an already-open ai-agent checkout. The deterministic Python engine rejects duplicate IDs and duplicate content and creates a timestamped same-directory backup before replacing runtime state. No arbitrary path or command is accepted.",
+        "Validate and import one speaking-session/v2 report, or a compatible v1 report, into the fixed English speaking project inside an already-open ai-agent checkout. An identical retry succeeds with status already_recorded and performs no write; reusing a session ID for different content fails. New state writes create timestamped same-directory backups. No arbitrary path or command is accepted.",
       inputSchema: {
         workspaceId: z
           .string()
@@ -114,7 +114,7 @@ export function registerSpeakingTools(
         report: z
           .record(z.string(), z.unknown())
           .describe(
-            "One complete speaking-session/v1 JSON object generated from the just-finished voice conversation.",
+            "One complete speaking-session/v2 JSON object generated from the just-finished voice conversation. speaking-session/v1 remains accepted for old reports.",
           ),
       },
       outputSchema: {
@@ -136,6 +136,8 @@ export function registerSpeakingTools(
         workspaceId,
         sessionId:
           typeof report.session_id === "string" ? report.session_id : undefined,
+        status:
+          typeof receipt.status === "string" ? receipt.status : undefined,
         success: true,
       });
       return speakingToolResult(receipt);
@@ -158,9 +160,12 @@ export async function recordSpeakingSession(
   report: Record<string, unknown>,
   runCli: SpeakingCliRunner = runSpeakingCli,
 ): Promise<Record<string, unknown>> {
-  if (report.schema_version !== "speaking-session/v1") {
+  if (
+    report.schema_version !== "speaking-session/v1"
+    && report.schema_version !== "speaking-session/v2"
+  ) {
     throw new Error(
-      "record_speaking_session requires schema_version speaking-session/v1",
+      "record_speaking_session requires schema_version speaking-session/v2 or speaking-session/v1",
     );
   }
   const serialized = JSON.stringify(report);

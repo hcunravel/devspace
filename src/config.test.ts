@@ -43,7 +43,7 @@ assert.equal(
 );
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "0" }).skillsEnabled, false);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "1" }).skillsEnabled, true);
-assert.equal(loadConfig(baseEnv).mcpSessionIdleTimeoutMs, 10 * 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionIdleTimeoutMs, 90 * 60 * 1_000);
 assert.equal(loadConfig(baseEnv).mcpSessionCleanupIntervalMs, 60 * 1_000);
 assert.equal(loadConfig(baseEnv).mcpSessionMax, 128);
 assert.equal(loadConfig(baseEnv).localAgentRetentionDays, 30);
