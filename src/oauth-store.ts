@@ -25,6 +25,12 @@ export interface PersistedTokenPair {
   refreshToken: PersistedRefreshTokenRecord;
 }
 
+export interface ClearedOAuthGrantCounts {
+  clients: number;
+  accessTokens: number;
+  refreshTokens: number;
+}
+
 function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boolean {
   let parsed: URL;
   try {
@@ -175,6 +181,25 @@ export class SqliteOAuthStore {
 
   deleteRefreshToken(tokenHash: string): void {
     this.database.sqlite.prepare("delete from oauth_refresh_tokens where token_hash = ?").run(tokenHash);
+  }
+
+  clearAll(): ClearedOAuthGrantCounts {
+    const clear = this.database.sqlite.transaction(() => {
+      const counts = {
+        clients: Number(
+          this.database.sqlite.prepare("select count(*) from oauth_clients").pluck().get(),
+        ),
+        accessTokens: Number(
+          this.database.sqlite.prepare("select count(*) from oauth_access_tokens").pluck().get(),
+        ),
+        refreshTokens: Number(
+          this.database.sqlite.prepare("select count(*) from oauth_refresh_tokens").pluck().get(),
+        ),
+      };
+      this.database.sqlite.prepare("delete from oauth_clients").run();
+      return counts;
+    });
+    return clear.immediate();
   }
 
   close(): void {

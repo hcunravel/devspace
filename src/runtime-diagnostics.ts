@@ -3,7 +3,14 @@ import { openDatabase } from "./db/client.js";
 export interface RuntimeDiagnostics {
   process: { uptimeSeconds: number; rssMb: number; heapUsedMb: number };
   workflow: { activeTasks: number; activeWriters: number };
-  agents: { active: number; failed: number; retained: number };
+  agents: {
+    active: number;
+    failed: number;
+    retained: number;
+    workflowActive: number;
+    workflowFailed: number;
+    workflowRetained: number;
+  };
 }
 
 export function collectRuntimeDiagnostics(stateDir: string): RuntimeDiagnostics {
@@ -24,6 +31,13 @@ export function collectRuntimeDiagnostics(stateDir: string): RuntimeDiagnostics 
         active: count(database.sqlite, "local_agent_sessions", "status in ('starting', 'running')"),
         failed: count(database.sqlite, "local_agent_sessions", "status = 'error'"),
         retained: count(database.sqlite, "local_agent_sessions", "1 = 1"),
+        workflowActive: count(
+          database.sqlite,
+          "workflow_agent_calls",
+          "status in ('starting', 'running')",
+        ),
+        workflowFailed: count(database.sqlite, "workflow_agent_calls", "status = 'failed'"),
+        workflowRetained: count(database.sqlite, "workflow_agent_calls", "1 = 1"),
       },
     };
   } finally {
@@ -33,7 +47,11 @@ export function collectRuntimeDiagnostics(stateDir: string): RuntimeDiagnostics 
 
 function count(
   sqlite: ReturnType<typeof openDatabase>["sqlite"],
-  table: "workflow_tasks" | "workflow_work_sessions" | "local_agent_sessions",
+  table:
+    | "workflow_tasks"
+    | "workflow_work_sessions"
+    | "local_agent_sessions"
+    | "workflow_agent_calls",
   where: string,
 ): number {
   const row = sqlite.prepare(`select count(*) as count from ${table} where ${where}`).get() as { count: number };

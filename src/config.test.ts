@@ -43,11 +43,14 @@ assert.equal(
 );
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "0" }).skillsEnabled, false);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "1" }).skillsEnabled, true);
-assert.equal(loadConfig(baseEnv).mcpSessionIdleTimeoutMs, 90 * 60 * 1_000);
-assert.equal(loadConfig(baseEnv).mcpSessionCleanupIntervalMs, 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionIdleTimeoutMs, 24 * 60 * 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionCleanupIntervalMs, 5 * 60 * 1_000);
+assert.equal(loadConfig(baseEnv).mcpSessionHandshakeTimeoutMs, 30 * 1_000);
 assert.equal(loadConfig(baseEnv).mcpSessionMax, 128);
 assert.equal(loadConfig(baseEnv).localAgentRetentionDays, 30);
 assert.equal(loadConfig(baseEnv).localAgentMaxRecords, 500);
+assert.equal(loadConfig(baseEnv).workflowAgentCallMax, 8);
+assert.equal(loadConfig(baseEnv).localAgentResultMaxBytes, 1024 * 1024);
 assert.deepEqual(loadConfig(baseEnv).clientAccess, {
   mode: "off",
   deniedClients: [],
@@ -68,9 +71,21 @@ assert.equal(
   loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS: "5678" }).mcpSessionCleanupIntervalMs,
   5678,
 );
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_HANDSHAKE_TIMEOUT_MS: "4321" }).mcpSessionHandshakeTimeoutMs,
+  4321,
+);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MCP_SESSION_MAX: "9" }).mcpSessionMax, 9);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_AGENT_RETENTION_DAYS: "7" }).localAgentRetentionDays, 7);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_AGENT_MAX_RECORDS: "50" }).localAgentMaxRecords, 50);
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_WORKFLOW_AGENT_CALL_MAX: "12" }).workflowAgentCallMax,
+  12,
+);
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_AGENT_RESULT_MAX_BYTES: "4096" }).localAgentResultMaxBytes,
+  4096,
+);
 assert.equal(loadConfig(baseEnv).stateDir, join(emptyConfigDir, "state"));
 
 assert.throws(

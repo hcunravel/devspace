@@ -175,6 +175,16 @@ function summarizeEvent(event: WorkflowRunEvent): string {
       return `Quota budget: ${string(payload.verdict) ?? "unknown"}.`;
     case "agent_scheduled":
       return `Implementation agent scheduled${string(payload.model) ? ` on ${string(payload.model)}` : ""}.`;
+    case "agent_call_started":
+      return `Agent call ${string(payload.callIndex) ?? "unknown"} started for ${string(payload.purpose) ?? "workflow work"}.`;
+    case "agent_call_running":
+      return `Agent call ${string(payload.callIndex) ?? "unknown"} is running.`;
+    case "agent_call_completed":
+      return `Agent call ${string(payload.callIndex) ?? "unknown"} completed${string(payload.resultBytes) ? ` with ${string(payload.resultBytes)} bytes` : ""}.`;
+    case "agent_call_failed":
+      return `Agent call ${string(payload.callIndex) ?? "unknown"} failed with ${string(payload.code) ?? "an error"}.`;
+    case "agent_call_cancelled":
+      return `Agent call ${string(payload.callIndex) ?? "unknown"} was cancelled.`;
     case "implementation_finished":
       return `Implementation finished with status ${string(payload.status) ?? "unknown"}.`;
     case "acceptance_started":

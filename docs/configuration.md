@@ -23,9 +23,20 @@ npx @waishnav/devspace init
 npx @waishnav/devspace serve
 npx @waishnav/devspace doctor
 npx @waishnav/devspace config get
+npx @waishnav/devspace config show
+npx @waishnav/devspace config set host 127.0.0.1
+npx @waishnav/devspace config set port 7676
+npx @waishnav/devspace config set domain devspace.example.com
 npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 npx @waishnav/devspace config set widgets changes
+npx @waishnav/devspace config rotate-owner
 ```
+
+`config show` prints effective connection paths and limits without exposing the
+Owner password. `config rotate-owner` generates a new password, revokes all
+persisted OAuth clients and tokens, and requires a server restart plus MCP
+client reconnection. It refuses to run when `DEVSPACE_OAUTH_OWNER_TOKEN` is
+supplied by the environment.
 
 ## Core Environment Variables
 
@@ -43,11 +54,24 @@ npx @waishnav/devspace config set widgets changes
 | `DEVSPACE_CLIENT_ACCESS_MODE` | `off` by default. Set to `enforce` to apply the cooperative client denylist during MCP initialization. |
 | `DEVSPACE_DENIED_CLIENTS` | Comma-separated client identities to deny when enforcement is enabled, for example `codex`. Clients that omit `clientInfo` remain allowed. |
 | `DEVSPACE_WORKFLOW_TOOLS` | `compact` by default; use `advanced` for low-level workflow lifecycle tools. |
-| `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `5400000` (90 minutes). |
-| `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `60000`. |
+| `DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS` | Idle MCP transport lifetime. Defaults to `86400000` (24 hours). |
+| `DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS` | MCP cleanup cadence. Defaults to `300000` (5 minutes). |
+| `DEVSPACE_MCP_SESSION_HANDSHAKE_TIMEOUT_MS` | Maximum time an initialization reservation or new transport may wait for `notifications/initialized`. Defaults to `30000`. |
 | `DEVSPACE_MCP_SESSION_MAX` | Hard cap for active MCP transports. Defaults to `128`. |
 | `DEVSPACE_AGENT_RETENTION_DAYS` | Terminal local-agent record retention. Defaults to `30`. |
 | `DEVSPACE_AGENT_MAX_RECORDS` | Maximum retained terminal local-agent records. Defaults to `500`. |
+| `DEVSPACE_WORKFLOW_AGENT_CALL_MAX` | Maximum managed local-agent calls in one Workflow Run. Defaults to `8`; maximum `256`. |
+| `DEVSPACE_AGENT_RESULT_MAX_BYTES` | Maximum UTF-8 bytes persisted from one local-agent result. Defaults to `1048576`; maximum `16777216`. |
+
+The last two settings may also be persisted as `workflowAgentCallMax` and
+`localAgentResultMaxBytes`. Calls over the Run limit fail before provider
+execution. Oversized results fail closed and are not written to
+`local_agent_sessions`.
+
+The managed worktree root is a reserved namespace. After a service restart, an
+existing managed worktree may be reopened by its exact persisted path and keeps
+the same Workspace ID. An unregistered sibling path under that root is rejected
+instead of being treated as an ordinary checkout.
 
 ## Native Artifact Download
 
@@ -74,6 +98,11 @@ The same settings may be persisted in `~/.devspace/config.json` as
 
 `download_artifact` accepts the native file object supplied by the MCP connector,
 a `workspaceId` returned by `open_workspace`, and a relative workspace `path`.
+For ChatGPT hosts that provide an `openai/session` identifier, repeated checkout
+opens for the same canonical project in one conversation reuse the persisted
+`workspaceId`. DevSpace still prepares and routes the current request on every
+open, but omits repeated bootstrap instructions, skills, and agent profiles.
+Worktree opens always remain isolated and fresh.
 DevSpace safely creates missing parent directories, refuses to overwrite an
 existing destination, and returns only the normalized workspace-relative path.
 Windows alternate data streams, device names, ambiguous trailing dots or spaces,
@@ -102,6 +131,15 @@ MCP clients discover metadata from:
 /.well-known/oauth-protected-resource/mcp
 /.well-known/oauth-authorization-server
 ```
+
+To invalidate every existing connection and issue a new Owner password:
+
+```bash
+npx @waishnav/devspace config rotate-owner
+npx @waishnav/devspace serve
+```
+
+Then reconnect the MCP App and approve it with the newly printed password.
 
 ## Tool Modes
 

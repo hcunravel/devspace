@@ -17,6 +17,12 @@ import {
 } from "./local-agent-store.js";
 import { resolveLocalAgentTarget } from "./local-agent-targets.js";
 import type { LocalAgentRunInput, LocalAgentRunResult } from "./local-agent-runtime.js";
+import {
+  classifyWorkflowError,
+  WorkflowError,
+  type StructuredWorkflowError,
+} from "./workflow-errors.js";
+import { WorkflowRunStore } from "./workflow-run-store.js";
 
 export interface ScheduledLocalAgentRun {
   agentId: string;
@@ -40,6 +46,7 @@ export interface StartLocalAgentSessionInput {
   executionPolicy?: LocalAgentExecutionPolicy;
   parentAgentId?: string;
   purpose?: LocalAgentRecord["purpose"];
+  workflowRunId?: string;
   schema?: object;
 }
 
@@ -82,13 +89,20 @@ export class LocalAgentSessionRunner {
       return prepared;
     } catch (error) {
       const message = errorMessage(error);
+      const classified = new WorkflowError({
+        code: "PROCESS_INTERRUPTED",
+        message: `Scheduler failed: ${message}`,
+        retryable: true,
+        recoveryAction: "RETRY",
+      }, error instanceof Error ? { cause: error } : undefined);
       const store = new LocalAgentStore(this.config.stateDir);
       try {
-        store.failRun(prepared.id, prepared.runId!, `Scheduler failed: ${message}`);
+        store.failRun(prepared.id, prepared.runId!, classified.message);
       } finally {
         store.close();
       }
-      throw new Error(`Scheduler failed: ${message}`, { cause: error });
+      this.failWorkflowAgentCall(prepared.runId!, classified.toJSON());
+      throw classified;
     }
   }
 
@@ -99,6 +113,7 @@ export class LocalAgentSessionRunner {
     schema?: object;
     schedulerKind: LocalAgentSchedulerKind;
     schedulerHandle: string;
+    throwOnFailure?: boolean;
   }): Promise<LocalAgentRecord> {
     const store = new LocalAgentStore(this.config.stateDir);
     let record: LocalAgentRecord;
@@ -109,8 +124,29 @@ export class LocalAgentSessionRunner {
         input.schedulerKind,
         input.schedulerHandle,
       );
+    } catch (error) {
+      const classified = classifyWorkflowError(error);
+      this.failWorkflowAgentCall(input.runId, classified.toJSON());
+      throw classified;
     } finally {
       store.close();
+    }
+    try {
+      this.markWorkflowAgentCallRunning(input.runId, record.id);
+    } catch (error) {
+      const classified = classifyWorkflowError(error);
+      const failureStore = new LocalAgentStore(this.config.stateDir);
+      try {
+        failureStore.failRun(
+          record.id,
+          input.runId,
+          `[${classified.code}] ${classified.message}`,
+        );
+      } finally {
+        failureStore.close();
+      }
+      this.failWorkflowAgentCall(input.runId, classified.toJSON());
+      throw classified;
     }
 
     const controller = new AbortController();
@@ -133,23 +169,55 @@ export class LocalAgentSessionRunner {
         schema: input.schema,
         abortController: controller,
       });
+      const latestResponse = result.structured === undefined
+        ? result.finalResponse
+        : JSON.stringify(result.structured);
+      const resultBytes = Buffer.byteLength(latestResponse, "utf8");
+      if (resultBytes > this.config.localAgentResultMaxBytes) {
+        throw new WorkflowError({
+          code: "RESULT_TOO_LARGE",
+          message: `Agent result is ${resultBytes} bytes, exceeding the ${this.config.localAgentResultMaxBytes}-byte limit.`,
+          retryable: false,
+          recoveryAction: "SPLIT_TASK",
+          details: {
+            agentId: record.id,
+            runId: input.runId,
+            resultBytes,
+            maximum: this.config.localAgentResultMaxBytes,
+          },
+        });
+      }
       const completionStore = new LocalAgentStore(this.config.stateDir);
+      let completed: LocalAgentRecord;
       try {
-        return completionStore.completeRun(record.id, input.runId, {
+        completed = completionStore.completeRun(record.id, input.runId, {
           providerSessionId: result.providerSessionId ?? undefined,
-          latestResponse: result.structured === undefined
-            ? result.finalResponse
-            : JSON.stringify(result.structured),
+          latestResponse,
         });
       } finally {
         completionStore.close();
       }
+      this.completeWorkflowAgentCall(input.runId, resultBytes);
+      return completed;
     } catch (error) {
+      const classified = classifyAgentExecutionError(error, record.provider);
       const failureStore = new LocalAgentStore(this.config.stateDir);
       try {
         const current = failureStore.get(record.id);
-        if (current?.status === "stopped") return current;
-        return failureStore.failRun(record.id, input.runId, errorMessage(error));
+        if (current?.status === "stopped") {
+          this.cancelWorkflowAgentCall(input.runId, current.error ?? "Cancelled by user.");
+          return current;
+        }
+        const failed = current?.status === "starting" || current?.status === "running"
+          ? failureStore.failRun(
+              record.id,
+              input.runId,
+              `[${classified.code}] ${classified.message}`,
+            )
+          : current ?? record;
+        this.failWorkflowAgentCall(input.runId, classified.toJSON());
+        if (input.throwOnFailure || current?.status === "idle") throw classified;
+        return failed;
       } finally {
         failureStore.close();
       }
@@ -180,7 +248,9 @@ export class LocalAgentSessionRunner {
           }
         }
       }
-      return store.stopRun(record.id, record.runId, "Cancelled by user.");
+      const stopped = store.stopRun(record.id, record.runId, "Cancelled by user.");
+      if (record.runId) this.cancelWorkflowAgentCall(record.runId, "Cancelled by user.");
+      return stopped;
     } finally {
       store.close();
     }
@@ -189,7 +259,9 @@ export class LocalAgentSessionRunner {
   recoverInterruptedInProcess(currentBootId: string): LocalAgentRecord[] {
     const store = new LocalAgentStore(this.config.stateDir);
     try {
-      return store.recoverInterruptedInProcess(currentBootId);
+      const recovered = store.recoverInterruptedInProcess(currentBootId);
+      this.recordRecoveredFailures(recovered);
+      return recovered;
     } finally {
       store.close();
     }
@@ -198,7 +270,9 @@ export class LocalAgentSessionRunner {
   recoverStaleStarting(graceMs = 60_000): LocalAgentRecord[] {
     const store = new LocalAgentStore(this.config.stateDir);
     try {
-      return store.recoverStaleStarting(new Date(Date.now() - graceMs));
+      const recovered = store.recoverStaleStarting(new Date(Date.now() - graceMs));
+      this.recordRecoveredFailures(recovered);
+      return recovered;
     } finally {
       store.close();
     }
@@ -209,10 +283,12 @@ export class LocalAgentSessionRunner {
   ): LocalAgentRecord[] {
     const store = new LocalAgentStore(this.config.stateDir);
     try {
-      return store.listActive()
+      const recovered = store.listActive()
         .filter((record) => record.status === "running" && record.schedulerKind === "detached")
         .filter((record) => inspect(record) === "dead")
         .map((record) => store.failRun(record.id, record.runId!, "Detached worker exited before the run completed."));
+      this.recordRecoveredFailures(recovered);
+      return recovered;
     } finally {
       store.close();
     }
@@ -221,6 +297,8 @@ export class LocalAgentSessionRunner {
   private async prepare(input: StartLocalAgentSessionInput): Promise<LocalAgentRecord> {
     const workspaceRoot = resolve(input.workspaceRoot);
     const store = new LocalAgentStore(this.config.stateDir);
+    const localRunId = randomUUID();
+    let workflowCallStarted = false;
     try {
       const existing = store.get(input.target);
       if (existing) {
@@ -229,36 +307,198 @@ export class LocalAgentSessionRunner {
         }
         const provider = readProvider(existing.provider);
         const executionPolicy = input.executionPolicy ?? existing.executionPolicy;
-        this.assertProviderAvailable(provider);
-        assertExecutionPolicySupported(provider, executionPolicy);
-        return store.beginRun(existing.id, {
-          runId: randomUUID(),
-          model: input.model ?? existing.model,
-          thinking: input.thinking ?? existing.thinking,
-          executionPolicy,
+        const model = input.model ?? existing.model;
+        const thinking = input.thinking ?? existing.thinking;
+        this.startWorkflowAgentCall(input, {
+          localRunId,
+          localAgentId: existing.id,
+          purpose: input.purpose ?? existing.purpose ?? "exploration",
+          provider,
+          profileName: existing.profileName,
+          model,
+          thinking,
         });
+        workflowCallStarted = Boolean(input.workflowRunId);
+        try {
+          this.assertAvailable(provider);
+          assertExecutionPolicySupported(provider, executionPolicy);
+          return store.beginRun(existing.id, {
+            runId: localRunId,
+            model,
+            thinking,
+            executionPolicy,
+          });
+        } catch (error) {
+          if (workflowCallStarted) {
+            this.failWorkflowAgentCall(localRunId, classifyWorkflowError(error).toJSON());
+          }
+          throw error;
+        }
       }
 
       const profiles = await this.loadProfiles(this.config, workspaceRoot);
       const target = resolveLocalAgentTarget(input.target, profiles, input.model, input.thinking);
       if (!target) throw new Error(`Unknown subagent profile or provider: ${input.target}`);
       const executionPolicy = input.executionPolicy ?? target.executionPolicy;
-      this.assertProviderAvailable(target.provider);
-      assertExecutionPolicySupported(target.provider, executionPolicy);
-      return store.create({
-        workspaceId: input.workspaceId,
-        workspaceRoot,
-        profileName: target.name,
+      this.startWorkflowAgentCall(input, {
+        localRunId,
+        purpose: input.purpose ?? "exploration",
         provider: target.provider,
+        profileName: target.name,
         model: target.model,
         thinking: target.thinking,
-        executionPolicy,
-        parentAgentId: input.parentAgentId,
-        purpose: input.purpose,
-        runId: randomUUID(),
       });
+      workflowCallStarted = Boolean(input.workflowRunId);
+      let createdRecord: LocalAgentRecord | undefined;
+      try {
+        this.assertAvailable(target.provider);
+        assertExecutionPolicySupported(target.provider, executionPolicy);
+        createdRecord = store.create({
+          workspaceId: input.workspaceId,
+          workspaceRoot,
+          profileName: target.name,
+          provider: target.provider,
+          model: target.model,
+          thinking: target.thinking,
+          executionPolicy,
+          parentAgentId: input.parentAgentId,
+          purpose: input.purpose,
+          runId: localRunId,
+        });
+        if (workflowCallStarted) {
+          this.bindWorkflowAgentCall(localRunId, createdRecord.id);
+        }
+        return createdRecord;
+      } catch (error) {
+        if (createdRecord) {
+          const current = store.get(createdRecord.id);
+          if (current?.status === "starting") {
+            store.failRun(
+              createdRecord.id,
+              localRunId,
+              `[${classifyWorkflowError(error).code}] ${errorMessage(error)}`,
+            );
+          }
+        }
+        if (workflowCallStarted) {
+          this.failWorkflowAgentCall(localRunId, classifyWorkflowError(error).toJSON());
+        }
+        throw error;
+      }
     } finally {
       store.close();
+    }
+  }
+
+  private assertAvailable(provider: LocalAgentProvider): void {
+    try {
+      this.assertProviderAvailable(provider);
+    } catch (error) {
+      throw new WorkflowError({
+        code: "PROVIDER_UNAVAILABLE",
+        message: `${provider} provider is unavailable: ${errorMessage(error)}`,
+        retryable: false,
+        recoveryAction: "MANUAL_REVIEW",
+        details: { provider },
+      }, { cause: error });
+    }
+  }
+
+  private startWorkflowAgentCall(
+    input: StartLocalAgentSessionInput,
+    call: {
+      localRunId: string;
+      localAgentId?: string;
+      purpose: NonNullable<LocalAgentRecord["purpose"]>;
+      provider: string;
+      profileName: string;
+      model?: string;
+      thinking?: string;
+    },
+  ): void {
+    if (!input.workflowRunId) return;
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      runs.startAgentCall({
+        workflowRunId: input.workflowRunId,
+        localRunId: call.localRunId,
+        localAgentId: call.localAgentId,
+        purpose: call.purpose,
+        provider: call.provider,
+        profileName: call.profileName,
+        model: call.model,
+        thinking: call.thinking,
+        maxCalls: this.config.workflowAgentCallMax,
+      });
+    } finally {
+      runs.close();
+    }
+  }
+
+  private bindWorkflowAgentCall(localRunId: string, localAgentId: string): void {
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      runs.bindAgentCall(localRunId, localAgentId);
+    } finally {
+      runs.close();
+    }
+  }
+
+  private markWorkflowAgentCallRunning(localRunId: string, localAgentId: string): void {
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      if (runs.getAgentCallByLocalRunId(localRunId)) {
+        runs.markAgentCallRunning(localRunId, localAgentId);
+      }
+    } finally {
+      runs.close();
+    }
+  }
+
+  private completeWorkflowAgentCall(localRunId: string, resultBytes: number): void {
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      if (runs.getAgentCallByLocalRunId(localRunId)) {
+        runs.completeAgentCall(localRunId, {
+          resultBytes,
+          maxResultBytes: this.config.localAgentResultMaxBytes,
+        });
+      }
+    } finally {
+      runs.close();
+    }
+  }
+
+  private failWorkflowAgentCall(
+    localRunId: string,
+    error: StructuredWorkflowError,
+  ): void {
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      runs.failAgentCall(localRunId, error);
+    } finally {
+      runs.close();
+    }
+  }
+
+  private cancelWorkflowAgentCall(localRunId: string, message: string): void {
+    const runs = new WorkflowRunStore(this.config.stateDir);
+    try {
+      runs.cancelAgentCall(localRunId, message);
+    } finally {
+      runs.close();
+    }
+  }
+
+  private recordRecoveredFailures(records: LocalAgentRecord[]): void {
+    for (const record of records) {
+      if (!record.runId) continue;
+      this.failWorkflowAgentCall(record.runId, {
+        code: "PROCESS_INTERRUPTED",
+        message: record.error ?? "Agent process was interrupted.",
+        retryable: true,
+        recoveryAction: "RETRY",
+      });
     }
   }
 }
@@ -282,6 +522,21 @@ function readProvider(value: string): LocalAgentProvider {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function classifyAgentExecutionError(
+  error: unknown,
+  provider: string,
+): WorkflowError {
+  const classified = classifyWorkflowError(error);
+  if (classified.code !== "UNKNOWN") return classified;
+  return new WorkflowError({
+    code: "PROVIDER_EXECUTION_FAILED",
+    message: `${provider} agent execution failed: ${classified.message}`,
+    retryable: false,
+    recoveryAction: "MANUAL_REVIEW",
+    details: { provider },
+  }, error instanceof Error ? { cause: error } : undefined);
 }
 
 function runKey(agentId: string, runId: string): string {

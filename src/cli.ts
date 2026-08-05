@@ -16,6 +16,7 @@ import {
   formatLocalAgentProviderAvailabilitySummary,
   getLocalAgentProviderAvailabilitySnapshot,
 } from "./local-agent-availability.js";
+import { SqliteOAuthStore } from "./oauth-store.js";
 import {
   parseLocalAgentRunArgs,
 } from "./local-agent-targets.js";
@@ -218,6 +219,9 @@ async function serve(): Promise<void> {
     console.log(`widgets: ${config.widgets}`);
     console.log(`inline output characters: ${config.inlineOutputCharacters}`);
     console.log(
+      `managed agent calls: max ${config.workflowAgentCallMax} per Workflow Run, result max ${config.localAgentResultMaxBytes} bytes`,
+    );
+    console.log(
       `client access: ${config.clientAccess.mode}` +
         (config.clientAccess.deniedClients.length > 0
           ? ` deny=${config.clientAccess.deniedClients.join(",")}`
@@ -275,6 +279,9 @@ async function runDoctor(): Promise<void> {
     console.log(`Widgets: ${config.widgets}`);
     console.log(`Inline output characters: ${config.inlineOutputCharacters}`);
     console.log(
+      `Managed agent calls: max ${config.workflowAgentCallMax} per Workflow Run, result max ${config.localAgentResultMaxBytes} bytes`,
+    );
+    console.log(
       `Client access: ${config.clientAccess.mode}` +
         (config.clientAccess.deniedClients.length > 0
           ? ` deny=${config.clientAccess.deniedClients.join(",")}`
@@ -309,6 +316,16 @@ function runConfigCommand(args: string[]): void {
     return;
   }
 
+  if (subcommand === "show") {
+    showEffectiveConfig();
+    return;
+  }
+
+  if (subcommand === "rotate-owner") {
+    rotateOwnerPassword();
+    return;
+  }
+
   if (subcommand !== "set") {
     throw new Error(`Unknown config command: ${subcommand}`);
   }
@@ -320,6 +337,35 @@ function runConfigCommand(args: string[]): void {
       publicBaseUrl: normalizeOptionalPublicBaseUrl(value),
     });
     console.log(`Updated ${files.configPath}`);
+    return;
+  }
+
+  if (key === "domain") {
+    if (!value) throw new Error("Missing domain value.");
+    writeDevspaceConfig({
+      ...files.config,
+      publicBaseUrl: normalizeDomain(value),
+    });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace and reconnect the MCP App for the domain change to take effect.");
+    return;
+  }
+
+  if (key === "host") {
+    const validation = validateHost(value);
+    if (validation) throw new Error(validation);
+    writeDevspaceConfig({ ...files.config, host: value });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace for the host change to take effect.");
+    return;
+  }
+
+  if (key === "port") {
+    const validation = validatePort(value);
+    if (validation) throw new Error(validation);
+    writeDevspaceConfig({ ...files.config, port: Number(value) });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace and repair the tunnel target if needed.");
     return;
   }
 
@@ -343,7 +389,118 @@ function runConfigCommand(args: string[]): void {
     return;
   }
 
-  throw new Error("Supported settings: publicBaseUrl <url|null>, widgets <off|changes|full>, autoCommitAccepted <true|false>.");
+  if (key === "workflowAgentCallMax") {
+    const parsed = parseBoundedInteger(value, 1, 256, "workflowAgentCallMax");
+    writeDevspaceConfig({ ...files.config, workflowAgentCallMax: parsed });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace for the agent-call limit change to take effect.");
+    return;
+  }
+
+  if (key === "localAgentResultMaxBytes") {
+    const parsed = parseBoundedInteger(
+      value,
+      1,
+      16 * 1024 * 1024,
+      "localAgentResultMaxBytes",
+    );
+    writeDevspaceConfig({ ...files.config, localAgentResultMaxBytes: parsed });
+    console.log(`Updated ${files.configPath}`);
+    console.log("Restart DevSpace for the result-size limit change to take effect.");
+    return;
+  }
+
+  throw new Error(
+    [
+      "Supported settings:",
+      "  host <hostname-or-ip>",
+      "  port <1-65535>",
+      "  domain <hostname|url|null>",
+      "  publicBaseUrl <url|null>",
+      "  widgets <off|changes|full>",
+      "  autoCommitAccepted <true|false>",
+      "  workflowAgentCallMax <1-256>",
+      "  localAgentResultMaxBytes <1-16777216>",
+    ].join("\n"),
+  );
+}
+
+function showEffectiveConfig(): void {
+  const files = loadDevspaceFiles();
+  const ownerPasswordSource = process.env.DEVSPACE_OAUTH_OWNER_TOKEN
+    ? "environment"
+    : files.auth.ownerToken
+      ? "auth file"
+      : "missing";
+  try {
+    const config = loadConfig();
+    console.log(JSON.stringify({
+      configDir: files.dir,
+      configPath: files.configPath,
+      authPath: files.authPath,
+      ownerPassword: {
+        configured: ownerPasswordSource !== "missing",
+        source: ownerPasswordSource,
+      },
+      effective: {
+        host: config.host,
+        port: config.port,
+        localMcpUrl: `http://${config.host}:${config.port}/mcp`,
+        publicBaseUrl: config.publicBaseUrl,
+        publicMcpUrl: publicMcpUrl(config.publicBaseUrl),
+        stateDir: config.stateDir,
+        worktreeRoot: config.worktreeRoot,
+        allowedRoots: config.allowedRoots,
+        allowedHosts: config.allowedHosts,
+        workflowAgentCallMax: config.workflowAgentCallMax,
+        localAgentResultMaxBytes: config.localAgentResultMaxBytes,
+      },
+      persisted: files.config,
+      note: "Restart DevSpace after persisted connection or workflow-limit changes.",
+    }, null, 2));
+  } catch (error) {
+    console.log(JSON.stringify({
+      configDir: files.dir,
+      configPath: files.configPath,
+      authPath: files.authPath,
+      ownerPassword: {
+        configured: ownerPasswordSource !== "missing",
+        source: ownerPasswordSource,
+      },
+      persisted: files.config,
+      error: errorMessage(error),
+    }, null, 2));
+  }
+}
+
+function rotateOwnerPassword(): void {
+  if (process.env.DEVSPACE_OAUTH_OWNER_TOKEN) {
+    throw new Error(
+      "DEVSPACE_OAUTH_OWNER_TOKEN is set in the environment. Remove or rotate that environment value instead.",
+    );
+  }
+
+  const files = loadDevspaceFiles();
+  if (!files.authExists) {
+    throw new Error("DevSpace auth is not configured. Run `devspace init` first.");
+  }
+  const config = loadConfig();
+  const oauth = new SqliteOAuthStore(config.stateDir);
+  let cleared;
+  try {
+    cleared = oauth.clearAll();
+  } finally {
+    oauth.close();
+  }
+
+  const ownerToken = generateOwnerToken();
+  writeDevspaceAuth({ ...files.auth, ownerToken });
+  console.log(`Updated ${files.authPath}`);
+  console.log(
+    `Revoked OAuth grants: ${cleared.clients} client(s), ${cleared.accessTokens} access token(s), ${cleared.refreshTokens} refresh token(s).`,
+  );
+  console.log(`New owner password: ${ownerToken}`);
+  console.log("Restart DevSpace, then reconnect and approve the MCP App with the new password.");
 }
 
 function publicMcpUrl(publicBaseUrl: string): string {
@@ -369,9 +526,16 @@ function printHelp(): void {
       "  devspace init            Create or update ~/.devspace/config.json and auth.json",
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
+      "  devspace config show     Show effective connection settings without secrets",
+      "  devspace config rotate-owner",
+      "  devspace config set host <hostname-or-ip>",
+      "  devspace config set port <1-65535>",
+      "  devspace config set domain <hostname|url|null>",
       "  devspace config set publicBaseUrl <url|null>",
       "  devspace config set widgets <off|changes|full>",
       "  devspace config set autoCommitAccepted <true|false>",
+      "  devspace config set workflowAgentCallMax <1-256>",
+      "  devspace config set localAgentResultMaxBytes <1-16777216>",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider-or-id> [--model <model>] [--thinking <level>] [--access <policy>] <prompt>",
       "  devspace agents show <id>",
@@ -564,6 +728,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function printAgentsHelp(): void {
   console.log(
     [
@@ -602,6 +770,14 @@ function normalizePublicBaseUrl(value: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
+function normalizeDomain(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "null" || trimmed === "none") return null;
+  return normalizePublicBaseUrl(
+    trimmed.includes("://") ? trimmed : `https://${trimmed}`,
+  );
+}
+
 type TextPromptOptions = Omit<Parameters<typeof prompts.text>[0], "validate"> & {
   defaultValue: string;
   validate?: (value: string | undefined) => string | Error | undefined;
@@ -622,6 +798,28 @@ function validatePort(value: string | undefined): string | undefined {
   return Number.isInteger(port) && port >= 1 && port <= 65535
     ? undefined
     : "Enter a port between 1 and 65535.";
+}
+
+function validateHost(value: string | undefined): string | undefined {
+  const host = value?.trim() ?? "";
+  if (!host) return "Enter a host name or IP address.";
+  if (host.includes("://") || /[/?#\s]/.test(host)) {
+    return "Host must be a hostname or IP address without a scheme, path, or whitespace.";
+  }
+  return undefined;
+}
+
+function parseBoundedInteger(
+  value: string,
+  minimum: number,
+  maximum: number,
+  label: string,
+): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(`${label} must be an integer between ${minimum} and ${maximum}.`);
+  }
+  return parsed;
 }
 
 function validateRequiredPublicBaseUrl(value: string | undefined): string | undefined {

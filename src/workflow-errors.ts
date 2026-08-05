@@ -7,6 +7,9 @@ export type WorkflowErrorCode =
   | "ACCEPTANCE_FAILED"
   | "COMMIT_FAILED"
   | "PROVIDER_UNAVAILABLE"
+  | "PROVIDER_EXECUTION_FAILED"
+  | "AGENT_CALL_LIMIT"
+  | "RESULT_TOO_LARGE"
   | "DATABASE_BUSY"
   | "CONNECTION_RESET"
   | "PROCESS_INTERRUPTED"
@@ -181,6 +184,30 @@ function classifyMessage(message: string): StructuredWorkflowError {
   if (/provider.*unavailable|cannot enforce|not found/.test(lower)) {
     return {
       code: "PROVIDER_UNAVAILABLE",
+      message,
+      retryable: false,
+      recoveryAction: "MANUAL_REVIEW",
+    };
+  }
+  if (/result.*too large|result.*exceeds|response.*exceeds/.test(lower)) {
+    return {
+      code: "RESULT_TOO_LARGE",
+      message,
+      retryable: false,
+      recoveryAction: "SPLIT_TASK",
+    };
+  }
+  if (/agent.call.*limit|reached.*agent calls/.test(lower)) {
+    return {
+      code: "AGENT_CALL_LIMIT",
+      message,
+      retryable: false,
+      recoveryAction: "SPLIT_TASK",
+    };
+  }
+  if (/provider.*execution failed|agent execution failed/.test(lower)) {
+    return {
+      code: "PROVIDER_EXECUTION_FAILED",
       message,
       retryable: false,
       recoveryAction: "MANUAL_REVIEW",

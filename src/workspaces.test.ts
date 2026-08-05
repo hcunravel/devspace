@@ -147,6 +147,23 @@ try {
   assert.equal(restoredWorktree.sourceRoot, gitRoot);
   assert.equal(restoredWorktree.root, persistentWorktree.workspace.root);
   assert.equal(restoredWorktree.worktree?.managed, true);
+
+  const reopenedWorktree = await restoredRegistry.openWorkspace(
+    persistentWorktree.workspace.root,
+  );
+  assert.equal(reopenedWorktree.workspace.id, persistentWorktree.workspace.id);
+  assert.equal(reopenedWorktree.workspace.mode, "worktree");
+  assert.equal(reopenedWorktree.workspace.root, persistentWorktree.workspace.root);
+  assert.match(
+    reopenedWorktree.agentsFiles.map((file) => file.content).join("\n"),
+    /git root instructions/,
+  );
+  await assert.rejects(
+    () => restoredRegistry.openWorkspace(
+      join(config.worktreeRoot, "unregistered-sibling"),
+    ),
+    /managed worktree root.*no active persisted session/i,
+  );
   secondStore.close();
 
   if (platform() !== "win32") {

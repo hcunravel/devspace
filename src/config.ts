@@ -13,6 +13,7 @@ export type WorkflowToolMode = "compact" | "advanced";
 const DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 const DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DEFAULT_ARTIFACT_MAX_FILE_BYTES = 100 * 1024 * 1024;
+const DEFAULT_LOCAL_AGENT_RESULT_MAX_BYTES = 1024 * 1024;
 
 export interface ServerConfig {
   host: string;
@@ -39,9 +40,12 @@ export interface ServerConfig {
   readOnlyLab: boolean;
   mcpSessionIdleTimeoutMs: number;
   mcpSessionCleanupIntervalMs: number;
+  mcpSessionHandshakeTimeoutMs: number;
   mcpSessionMax: number;
   localAgentRetentionDays: number;
   localAgentMaxRecords: number;
+  workflowAgentCallMax: number;
+  localAgentResultMaxBytes: number;
   clientAccess: ClientAccessConfig;
   logging: LoggingConfig;
 }
@@ -305,13 +309,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     readOnlyLab: parseBoolean(env.DEVSPACE_READ_ONLY_LAB),
     mcpSessionIdleTimeoutMs: parsePositiveInteger(
       env.DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS,
-      90 * 60 * 1_000,
+      24 * 60 * 60 * 1_000,
       "DEVSPACE_MCP_SESSION_IDLE_TIMEOUT_MS",
     ),
     mcpSessionCleanupIntervalMs: parsePositiveInteger(
       env.DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS,
-      60 * 1_000,
+      5 * 60 * 1_000,
       "DEVSPACE_MCP_SESSION_CLEANUP_INTERVAL_MS",
+    ),
+    mcpSessionHandshakeTimeoutMs: parsePositiveInteger(
+      env.DEVSPACE_MCP_SESSION_HANDSHAKE_TIMEOUT_MS,
+      30 * 1_000,
+      "DEVSPACE_MCP_SESSION_HANDSHAKE_TIMEOUT_MS",
     ),
     mcpSessionMax: parsePositiveInteger(env.DEVSPACE_MCP_SESSION_MAX, 128, "DEVSPACE_MCP_SESSION_MAX"),
     localAgentRetentionDays: parsePositiveInteger(
@@ -323,6 +332,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       env.DEVSPACE_AGENT_MAX_RECORDS,
       500,
       "DEVSPACE_AGENT_MAX_RECORDS",
+    ),
+    workflowAgentCallMax: parsePositiveInteger(
+      env.DEVSPACE_WORKFLOW_AGENT_CALL_MAX
+        ?? numberConfigValue(files.config.workflowAgentCallMax),
+      8,
+      "DEVSPACE_WORKFLOW_AGENT_CALL_MAX",
+      256,
+    ),
+    localAgentResultMaxBytes: parsePositiveInteger(
+      env.DEVSPACE_AGENT_RESULT_MAX_BYTES
+        ?? numberConfigValue(files.config.localAgentResultMaxBytes),
+      DEFAULT_LOCAL_AGENT_RESULT_MAX_BYTES,
+      "DEVSPACE_AGENT_RESULT_MAX_BYTES",
+      16 * 1024 * 1024,
     ),
     clientAccess: parseClientAccessConfig(env, files.config.clientAccess),
     logging: parseLoggingConfig(env),

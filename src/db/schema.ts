@@ -38,6 +38,23 @@ export const loadedAgentFiles = sqliteTable(
   ],
 );
 
+export const workspaceConversationBindings = sqliteTable(
+  "workspace_conversation_bindings",
+  {
+    conversationScopeId: text("conversation_scope_id").notNull(),
+    targetKey: text("target_key").notNull(),
+    workspaceSessionId: text("workspace_session_id")
+      .notNull()
+      .references(() => workspaceSessions.id, { onDelete: "cascade" }),
+    createdAt: text("created_at").notNull(),
+    lastUsedAt: text("last_used_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.conversationScopeId, table.targetKey] }),
+    index("workspace_conversation_bindings_workspace_idx").on(table.workspaceSessionId),
+  ],
+);
+
 export const oauthClients = sqliteTable(
   "oauth_clients",
   {
@@ -161,9 +178,37 @@ export const workflowCheckpoints = sqliteTable("workflow_checkpoints", {
   deterministicJson: text("deterministic_json").notNull(), summaryJson: text("summary_json").notNull(), createdAt: text("created_at").notNull(),
 });
 
+export const workflowAgentCalls = sqliteTable(
+  "workflow_agent_calls",
+  {
+    id: text("id").primaryKey(),
+    workflowRunId: text("workflow_run_id").notNull(),
+    callIndex: integer("call_index").notNull(),
+    localAgentId: text("local_agent_id"),
+    localRunId: text("local_run_id").notNull().unique(),
+    purpose: text("purpose").notNull(),
+    provider: text("provider").notNull(),
+    profileName: text("profile_name").notNull(),
+    model: text("model"),
+    thinking: text("thinking"),
+    status: text("status").notNull(),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    resultBytes: integer("result_bytes"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("workflow_agent_calls_run_idx").on(table.workflowRunId, table.callIndex),
+    index("workflow_agent_calls_agent_idx").on(table.localAgentId, table.updatedAt),
+  ],
+);
+
 export type WorkspaceSessionRow = typeof workspaceSessions.$inferSelect;
 export type NewWorkspaceSessionRow = typeof workspaceSessions.$inferInsert;
 export type LoadedAgentFileRow = typeof loadedAgentFiles.$inferSelect;
 export type NewLoadedAgentFileRow = typeof loadedAgentFiles.$inferInsert;
+export type WorkspaceConversationBindingRow = typeof workspaceConversationBindings.$inferSelect;
+export type NewWorkspaceConversationBindingRow = typeof workspaceConversationBindings.$inferInsert;
 export type LocalAgentSessionRow = typeof localAgentSessions.$inferSelect;
 export type NewLocalAgentSessionRow = typeof localAgentSessions.$inferInsert;

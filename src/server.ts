@@ -59,8 +59,10 @@ import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
   McpSessionRegistry,
   type McpSessionCloseResult,
+  type McpSessionReservation,
 } from "./mcp-sessions.js";
 import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.js";
+import { openAiConversationScopeId } from "./request-meta.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
@@ -579,6 +581,16 @@ function sendJsonRpcError(
   });
 }
 
+function containsJsonRpcMethod(body: unknown, method: string): boolean {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.some((message) =>
+    typeof message === "object"
+    && message !== null
+    && "method" in message
+    && (message as { method?: unknown }).method === method
+  );
+}
+
 export function handleClientAccessInitialize(
   res: Response,
   body: unknown,
@@ -783,6 +795,7 @@ async function executeDelegatedWorkflow(input: {
           executionPolicy: "read_only",
           parentAgentId: input.implementation.agentId,
           purpose: "acceptance",
+          workflowRunId: input.workflowRunId,
         },
       ), {
         maxRetries: 1,
@@ -872,6 +885,7 @@ async function executeDelegatedWorkflow(input: {
         ].join("\n\n"),
         executionPolicy: "workspace_write",
         purpose: "repair",
+        workflowRunId: input.workflowRunId,
       });
       appendWorkflowRunEvent(input.config, input.workflowRunId, "repair_finished", {
         attempt: repairAttempts,
@@ -1024,6 +1038,7 @@ async function runInlineAgent(
     schema: scheduled.schema,
     schedulerKind: "in_process",
     schedulerHandle: bootId,
+    throwOnFailure: true,
   });
 }
 
@@ -2148,13 +2163,13 @@ export function createMcpServer(
             managed: z.boolean(),
           })
           .optional(),
-        agentsFiles: z.array(workspaceAgentsFileOutputSchema),
-        availableAgentsFiles: z.array(workspaceAvailableAgentsFileOutputSchema),
-        skills: z.array(workspaceSkillOutputSchema),
-        agentProviders: z.array(workspaceLocalAgentProviderOutputSchema),
-        agents: z.array(workspaceLocalAgentOutputSchema),
+        agentsFiles: z.array(workspaceAgentsFileOutputSchema).optional(),
+        availableAgentsFiles: z.array(workspaceAvailableAgentsFileOutputSchema).optional(),
+        skills: z.array(workspaceSkillOutputSchema).optional(),
+        agentProviders: z.array(workspaceLocalAgentProviderOutputSchema).optional(),
+        agents: z.array(workspaceLocalAgentOutputSchema).optional(),
         capabilities: workspaceCapabilitiesOutputSchema,
-        skillDiagnostics: z.array(z.unknown()),
+        skillDiagnostics: z.array(z.unknown()).optional(),
         preparation: z.unknown(),
         routingDecision: z.object({
           route: z.enum(["delegated", "direct", "adaptive"]),
@@ -2168,9 +2183,18 @@ export function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "workspace"),
       annotations: { readOnlyHint: true },
     },
-    async ({ path, request, intent, result, boundaries, verification, implementationRoute, mode, baseRef }) => {
+    async ({ path, request, intent, result, boundaries, verification, implementationRoute, mode, baseRef }, { _meta }) => {
       const startedAt = performance.now();
-      const { workspace, agentsFiles, availableAgentsFiles } = await workspaces.openWorkspace({ path, mode, baseRef });
+      const {
+        workspace,
+        agentsFiles,
+        availableAgentsFiles,
+        workspaceReused,
+        includeBootstrapContext,
+      } = await workspaces.openWorkspace(
+        { path, mode, baseRef },
+        { conversationScopeId: openAiConversationScopeId(_meta) },
+      );
       withWorkflowControlPlane(config, (control) => control.migrateLegacyWorkspace(workspace.id, workspace.root));
       const routingDecision = implementationRoutingDecision(config, request, intent, implementationRoute);
       const preparation = withWorkflowControlPlane(config, (control) => control.prepareWork({
@@ -2195,17 +2219,17 @@ export function createMcpServer(
           root: workspace.root,
         });
       }
-      const visibleSkills = workspace.skills
+      const cardSkills = workspace.skills
         .filter((skill) => !skill.disableModelInvocation)
         .map((skill) => ({
           name: skill.name,
           description: skill.description,
           path: formatPathForPrompt(skill.filePath),
         }));
-      const visibleAgentProviders = config.subagents ? localAgentProviders : [];
-      const visibleAgents = workspace.agentProfiles.map((profile) => {
+      const cardAgentProviders = config.subagents ? localAgentProviders : [];
+      const cardAgents = workspace.agentProfiles.map((profile) => {
         const summary = summarizeLocalAgentProfile(profile);
-        const availability = visibleAgentProviders.find((provider) => provider.name === summary.provider);
+        const availability = cardAgentProviders.find((provider) => provider.name === summary.provider);
         const policySupported = availability?.supportedExecutionPolicies.includes(summary.executionPolicy);
         return {
           ...summary,
@@ -2215,25 +2239,36 @@ export function createMcpServer(
             : availability?.reason,
         };
       });
-      const loadedAgentsFiles = agentsFiles.map((file) => ({
+      const cardAgentsFiles = agentsFiles.map((file) => ({
         path: formatAgentsPath(file.path, workspace.root),
         content: file.content,
       }));
-      const availableAgentsFileOutputs = availableAgentsFiles.map((file) => ({
+      const cardAvailableAgentsFiles = availableAgentsFiles.map((file) => ({
         path: formatAgentsPath(file.path, workspace.root),
       }));
+      const visibleSkills = includeBootstrapContext ? cardSkills : [];
+      const visibleAgentProviders = includeBootstrapContext ? cardAgentProviders : [];
+      const visibleAgents = includeBootstrapContext ? cardAgents : [];
+      const loadedAgentsFiles = includeBootstrapContext ? cardAgentsFiles : [];
+      const availableAgentsFileOutputs = includeBootstrapContext ? cardAvailableAgentsFiles : [];
       const capabilities = unifiedWorkspaceCapabilities(config);
       const instruction = [
-        config.readOnlyLab
-          ? unifiedWorkspaceInstruction(config)
-          : "Reuse this workspaceId and follow applicable project instructions.",
+        workspaceReused
+          ? `Workspace ${workspace.id} is already open for this checkout in this conversation. Reuse it and continue following the previously supplied project context.`
+          : config.readOnlyLab
+            ? unifiedWorkspaceInstruction(config)
+            : "Reuse this workspaceId and follow applicable project instructions.",
         preparedWorkspaceInstruction(preparation, intent, recommendedAction),
       ].join(" ");
       const resultContent: ToolContent[] = [
         {
           type: "text" as const,
           text: [
-            `Opened workspace ${workspace.id}`,
+            workspaceReused
+              ? `Workspace already open as ${workspace.id}.`
+              : workspace.mode === "worktree"
+                ? `Opened isolated worktree workspace ${workspace.id}.`
+                : `Opened workspace ${workspace.id}.`,
             `Root: ${workspace.root}`,
             `Mode: ${workspace.mode}`,
             loadedAgentsFiles.length > 0
@@ -2277,12 +2312,15 @@ export function createMcpServer(
             workspaceId: workspace.id,
             root: workspace.root,
             path: workspace.root,
+            mode: workspace.mode,
+            workspaceReused,
+            includeBootstrapContext,
             summary: {
-              agentsFiles: loadedAgentsFiles.length,
-              availableAgentsFiles: availableAgentsFileOutputs.length,
-              skills: visibleSkills.length,
-              agentProviders: visibleAgentProviders.length,
-              agents: visibleAgents.length,
+              agentsFiles: cardAgentsFiles.length,
+              availableAgentsFiles: cardAvailableAgentsFiles.length,
+              skills: cardSkills.length,
+              agentProviders: cardAgentProviders.length,
+              agents: cardAgents.length,
               skillDiagnostics: workspace.skillDiagnostics.length,
             },
           },
@@ -2293,13 +2331,17 @@ export function createMcpServer(
           mode: workspace.mode,
           sourceRoot: workspace.sourceRoot,
           worktree: workspace.worktree,
-          agentsFiles: loadedAgentsFiles,
-          availableAgentsFiles: availableAgentsFileOutputs,
-          skills: visibleSkills,
-          agentProviders: visibleAgentProviders,
-          agents: visibleAgents,
           capabilities,
-          skillDiagnostics: workspace.skillDiagnostics,
+          ...(includeBootstrapContext
+            ? {
+                agentsFiles: loadedAgentsFiles,
+                availableAgentsFiles: availableAgentsFileOutputs,
+                skills: visibleSkills,
+                agentProviders: visibleAgentProviders,
+                agents: visibleAgents,
+                skillDiagnostics: workspace.skillDiagnostics,
+              }
+            : {}),
           preparation,
           routingDecision,
           recommendedAction,
@@ -3497,6 +3539,7 @@ export function createMcpServer(
         thinking: effectiveThinking,
         executionPolicy: effectivePolicy,
         purpose: "implementation",
+        workflowRunId,
         schema: outputSchema,
       }, {
         kind: "in_process",
@@ -3611,8 +3654,21 @@ export function createMcpServer(
       }
 
       const effectivePolicy = executionPolicy ?? existing.executionPolicy;
+      let workflowRunId: string | undefined;
       if (effectivePolicy !== "read_only") {
         authorizeWorkspaceWrite(config, workspaceId, workSessionId, "delegated");
+      }
+      if (workSessionId) {
+        const context = withWorkflowControlPlane(
+          config,
+          (control) => control.getSessionContext(workSessionId),
+        );
+        const run = await ensureWorkflowRun({
+          stateDir: config.stateDir,
+          session: context.session,
+          actualRoute: effectivePolicy === "read_only" ? undefined : "delegated",
+        });
+        workflowRunId = run.id;
       }
       const record = await localAgentRunner.start({
         workspaceId,
@@ -3623,6 +3679,7 @@ export function createMcpServer(
         thinking,
         executionPolicy: effectivePolicy,
         purpose: existing.purpose,
+        workflowRunId,
         schema: outputSchema,
       }, {
         kind: "in_process",
@@ -4518,7 +4575,10 @@ export function createServer(
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
   });
-  const transports = new McpSessionRegistry<Transport>();
+  const transports = new McpSessionRegistry<Transport>({
+    maxSessions: config.mcpSessionMax,
+    handshakeTimeoutMs: config.mcpSessionHandshakeTimeoutMs,
+  });
   const issuerUrl = publicBaseUrl(config);
   const mcpUrl = new URL("mcp", issuerUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
@@ -4566,7 +4626,12 @@ export function createServer(
   const localAgentRuntime = initializeLocalAgentRuntime(config);
 
   const logSessionCloseResults = (
-    reason: "idle_timeout" | "session_limit" | "server_shutdown",
+    reason:
+      | "initialization_failed"
+      | "handshake_timeout"
+      | "idle_timeout"
+      | "session_limit"
+      | "server_shutdown",
     results: McpSessionCloseResult[],
   ) => {
     for (const result of results) {
@@ -4588,6 +4653,7 @@ export function createServer(
 
   const sessionCleanupTimer = setInterval(() => {
     void (async () => {
+      logSessionCloseResults("handshake_timeout", await transports.closeStaleHandshakes());
       logSessionCloseResults("idle_timeout", await transports.closeIdle(config.mcpSessionIdleTimeoutMs));
       logSessionCloseResults("session_limit", await transports.closeExcess(config.mcpSessionMax));
     })();
@@ -4673,7 +4739,13 @@ export function createServer(
       version: DEVSPACE_VERSION.version,
       mcpSessions: {
         active: transports.size,
-        maximum: config.mcpSessionMax,
+        sessions: transports.size,
+        activeRequests: transports.activeRequests,
+        initializing: transports.initializingSessions,
+        pendingReservations: transports.pendingReservations,
+        occupiedCapacity: transports.occupiedCapacity,
+        maximum: transports.maxSessions,
+        handshakeTimeoutMs: config.mcpSessionHandshakeTimeoutMs,
         idleTimeoutMs: config.mcpSessionIdleTimeoutMs,
         cleanupIntervalMs: config.mcpSessionCleanupIntervalMs,
       },
@@ -4686,6 +4758,8 @@ export function createServer(
     const requestId = res.locals.requestId as string | undefined;
     const sessionId = req.header("mcp-session-id");
     const initializeRequest = req.method === "POST" && isInitializeRequest(req.body);
+    const initializedNotification = req.method === "POST"
+      && containsJsonRpcMethod(req.body, "notifications/initialized");
 
     await new Promise<void>((resolve, reject) => {
       bearerAuth(req, res, (error?: unknown) => {
@@ -4745,20 +4819,49 @@ export function createServer(
       isInitialize: initializeRequest,
     });
 
-    try {
-      let transport: Transport | undefined;
+    let transport: Transport | undefined;
+    let reservation: McpSessionReservation | undefined;
+    let reservationCommitted = false;
+    let activeSessionId: string | undefined;
 
+    try {
       if (sessionId) {
-        transport = transports.get(sessionId);
+        transport = transports.markActive(sessionId);
         if (!transport) {
           sendJsonRpcError(res, 404, -32000, "Unknown MCP session");
           return;
         }
+        activeSessionId = sessionId;
       } else if (initializeRequest) {
+        reservation = transports.tryReserveSlot();
+        if (!reservation) {
+          logEvent(config.logging, "warn", "mcp_session_capacity_rejected", {
+            requestId,
+            occupiedCapacity: transports.occupiedCapacity,
+            maximum: transports.maxSessions,
+            ...requestLogFields(req, config),
+          });
+          sendJsonRpcError(
+            res,
+            503,
+            -32004,
+            "MCP session capacity reached",
+            extractJsonRpcId(req.body),
+          );
+          return;
+        }
+        logSessionCloseResults("session_limit", await reservation.evictedCloseResults);
+        const reservationId = reservation.id;
+
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSessionId) => {
-            if (transport) transports.register(newSessionId, transport);
+            if (!transport) {
+              throw new Error("MCP transport missing during session initialization");
+            }
+            transports.commitReservation(reservationId, newSessionId, transport);
+            reservationCommitted = true;
+            activeSessionId = newSessionId;
             logEvent(config.logging, "info", "mcp_session_created", {
               requestId,
               sessionIdPrefix: sessionIdPrefix(newSessionId),
@@ -4766,6 +4869,7 @@ export function createServer(
             });
           },
         });
+        transports.attachReservationTransport(reservationId, transport);
 
         transport.onclose = () => {
           const closedSessionId = transport?.sessionId;
@@ -4793,6 +4897,9 @@ export function createServer(
       }
 
       await transport.handleRequest(req, res, req.body);
+      if (initializedNotification && sessionId) {
+        transports.completeHandshake(sessionId);
+      }
     } catch (error) {
       logEvent(config.logging, "error", "mcp_request_error", {
         requestId,
@@ -4800,6 +4907,32 @@ export function createServer(
       });
       if (!res.headersSent) {
         sendJsonRpcError(res, 500, -32603, "Internal server error");
+      }
+    } finally {
+      if (activeSessionId) {
+        try {
+          transports.markIdle(activeSessionId);
+        } catch (error) {
+          logEvent(config.logging, "error", "mcp_session_activity_error", {
+            requestId,
+            sessionIdPrefix: sessionIdPrefix(activeSessionId),
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (reservation && !reservationCommitted) {
+        const released = transports.releaseReservation(reservation.id);
+        if (transport && released) {
+          const pendingSessionId = transport.sessionId ?? reservation.id;
+          let closeResult: McpSessionCloseResult;
+          try {
+            await transport.close();
+            closeResult = { sessionId: pendingSessionId };
+          } catch (error) {
+            closeResult = { sessionId: pendingSessionId, error };
+          }
+          logSessionCloseResults("initialization_failed", [closeResult]);
+        }
       }
     }
   });

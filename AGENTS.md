@@ -19,10 +19,10 @@ The model-facing workflow is workspace based. MCP clients should call
 `open_workspace` once per local project directory or worktree with the current
 natural-language request and intent. Opening also prepares durable workflow
 routing and returns the recommended next action. Clients then reuse the returned
-`workspaceId` for subsequent tool calls in that same folder. Do not
-call `open_workspace` again for the same folder unless the `workspaceId` is
-rejected as unknown, the client switches folders/worktrees or checkout/worktree
-mode, or the user explicitly asks to reopen. `AGENTS.md` files are returned
+`workspaceId` for subsequent tool calls in that same folder. ChatGPT checkout
+opens may also reuse that identifier automatically within one conversation;
+this is an execution convenience and never replaces Task or Work Session
+identity. Worktree opens remain isolated. `AGENTS.md` files are returned
 automatically by `open_workspace` and by later tool calls when the requested path
 enters a directory with instructions that have not been loaded for that
 workspace.

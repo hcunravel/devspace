@@ -3,6 +3,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -24,6 +26,8 @@ export interface DevspaceUserConfig {
   agentDir?: string;
   subagents?: boolean;
   autoCommitAccepted?: boolean;
+  workflowAgentCallMax?: number;
+  localAgentResultMaxBytes?: number;
   clientAccess?: {
     mode?: "off" | "enforce";
     deniedClients?: string[];
@@ -134,5 +138,12 @@ function readJsonFile<T>(filePath: string): T {
 }
 
 function writeJsonFile(filePath: string, value: unknown, mode: number): void {
-  writeFileSync(filePath, JSON.stringify(value, null, 2) + "\n", { mode });
+  const temporaryPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temporaryPath, JSON.stringify(value, null, 2) + "\n", { mode });
+    renameSync(temporaryPath, filePath);
+  } catch (error) {
+    rmSync(temporaryPath, { force: true });
+    throw error;
+  }
 }

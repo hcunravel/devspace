@@ -67,6 +67,16 @@ const migrations: Migration[] = [
     name: "controlled-dynamic-workflow",
     up: migrateControlledDynamicWorkflow,
   },
+  {
+    version: 13,
+    name: "workflow-agent-call-ledger",
+    up: migrateWorkflowAgentCallLedger,
+  },
+  {
+    version: 14,
+    name: "workspace-conversation-bindings",
+    up: migrateWorkspaceConversationBindings,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -306,6 +316,53 @@ function migrateControlledDynamicWorkflow(sqlite: Database.Database): void {
       created_at text not null,
       updated_at text not null
     );
+  `);
+}
+
+function migrateWorkflowAgentCallLedger(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workflow_agent_calls (
+      id text primary key,
+      workflow_run_id text not null references workflow_runs(id) on delete cascade,
+      call_index integer not null,
+      local_agent_id text,
+      local_run_id text not null unique,
+      purpose text not null check(purpose in ('implementation', 'acceptance', 'repair', 'exploration')),
+      provider text not null,
+      profile_name text not null,
+      model text,
+      thinking text,
+      status text not null check(status in ('starting', 'running', 'completed', 'failed', 'cancelled')),
+      error_code text,
+      error_message text,
+      result_bytes integer,
+      created_at text not null,
+      updated_at text not null,
+      unique(workflow_run_id, call_index)
+    );
+    create index if not exists workflow_agent_calls_run_idx
+      on workflow_agent_calls(workflow_run_id, call_index);
+    create index if not exists workflow_agent_calls_agent_idx
+      on workflow_agent_calls(local_agent_id, updated_at desc);
+  `);
+}
+
+function migrateWorkspaceConversationBindings(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists workspace_conversation_bindings (
+      conversation_scope_id text not null,
+      target_key text not null,
+      workspace_session_id text not null,
+      created_at text not null,
+      last_used_at text not null,
+      primary key (conversation_scope_id, target_key),
+      foreign key (workspace_session_id)
+        references workspace_sessions(id)
+        on delete cascade
+    );
+
+    create index if not exists workspace_conversation_bindings_workspace_idx
+      on workspace_conversation_bindings(workspace_session_id);
   `);
 }
 

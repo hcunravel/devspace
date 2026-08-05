@@ -50,9 +50,12 @@ const config: ServerConfig = {
   readOnlyLab: true,
   mcpSessionIdleTimeoutMs: 600_000,
   mcpSessionCleanupIntervalMs: 60_000,
+  mcpSessionHandshakeTimeoutMs: 30_000,
   mcpSessionMax: 128,
   localAgentRetentionDays: 30,
   localAgentMaxRecords: 500,
+  workflowAgentCallMax: 8,
+  localAgentResultMaxBytes: 1024 * 1024,
   clientAccess: {
     mode: "off",
     deniedClients: [],

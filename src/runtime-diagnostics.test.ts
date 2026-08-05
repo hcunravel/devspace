@@ -10,6 +10,8 @@ try {
   assert.equal(diagnostics.workflow.activeTasks, 0);
   assert.equal(diagnostics.workflow.activeWriters, 0);
   assert.equal(diagnostics.agents.active, 0);
+  assert.equal(diagnostics.agents.workflowActive, 0);
+  assert.equal(diagnostics.agents.workflowFailed, 0);
   assert.ok(diagnostics.process.rssMb > 0);
 } finally {
   rmSync(stateDir, { recursive: true, force: true });

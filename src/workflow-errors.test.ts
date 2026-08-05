@@ -19,6 +19,24 @@ assert.equal(busy.code, "DATABASE_BUSY");
 assert.equal(busy.retryable, true);
 assert.match(formatStructuredWorkflowError(busy), /\[DATABASE_BUSY\]/);
 
+const callLimit = classifyWorkflowError(
+  new Error("Workflow Run reached its limit of 8 agent calls."),
+);
+assert.equal(callLimit.code, "AGENT_CALL_LIMIT");
+assert.equal(callLimit.recoveryAction, "SPLIT_TASK");
+
+const oversized = classifyWorkflowError(
+  new Error("Agent result is too large and exceeds the configured limit."),
+);
+assert.equal(oversized.code, "RESULT_TOO_LARGE");
+assert.equal(oversized.recoveryAction, "SPLIT_TASK");
+
+const providerFailure = classifyWorkflowError(
+  new Error("codex agent execution failed: provider exited"),
+);
+assert.equal(providerFailure.code, "PROVIDER_EXECUTION_FAILED");
+assert.equal(providerFailure.retryable, false);
+
 let attempts = 0;
 const recovered = await withAutomaticRecovery(async () => {
   attempts += 1;

@@ -77,6 +77,7 @@ _Avoid_: Skill lookup, command routing
 ## Relationships
 
 - An **MCP host** opens and operates one or more **Workspaces**.
+- An MCP-host conversation may reuse one checkout **Workspace** as a transport convenience, but it never owns durable workflow identity.
 - A **Work request** is matched to existing product work before new durable state is proposed.
 - A **Workspace** exposes execution tools but does not own product identity.
 - A **Product Line** owns Goal history and at most one active **Milestone**.
