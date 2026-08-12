@@ -77,6 +77,11 @@ const migrations: Migration[] = [
     name: "workspace-conversation-bindings",
     up: migrateWorkspaceConversationBindings,
   },
+  {
+    version: 15,
+    name: "local-agent-model-observability",
+    up: migrateLocalAgentModelObservability,
+  },
 ];
 
 export function migrateDatabase(sqlite: Database.Database): void {
@@ -249,6 +254,15 @@ function migrateLocalAgentWorkflowLineage(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "local_agent_sessions", "purpose", "text");
   sqlite.exec(`create index if not exists local_agent_sessions_parent_idx
     on local_agent_sessions(parent_agent_id, created_at)`);
+}
+
+function migrateLocalAgentModelObservability(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "local_agent_sessions", "requested_model", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "accepted_model", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "observed_provider", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "observed_model", "text");
+  addColumnIfMissing(sqlite, "local_agent_sessions", "usage_json", "text");
+  sqlite.prepare("update local_agent_sessions set accepted_model = model where accepted_model is null and model is not null").run();
 }
 
 function migrateWorkflowImplementationRoute(sqlite: Database.Database): void {

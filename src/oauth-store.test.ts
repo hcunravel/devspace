@@ -55,6 +55,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 12, name: "controlled-dynamic-workflow" },
       { version: 13, name: "workflow-agent-call-ledger" },
       { version: 14, name: "workspace-conversation-bindings" },
+      { version: 15, name: "local-agent-model-observability" },
     ]);
   } finally {
     database.close();

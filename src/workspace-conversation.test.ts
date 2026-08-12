@@ -67,9 +67,15 @@ test("conversation checkout reuse is stable, scoped, concurrent, and persistent"
 
   store.close();
   store = new SqliteWorkspaceStore(config.stateDir);
-  const restored = await new WorkspaceRegistry(config, store).openWorkspace(project, {
+  const restoredRegistry = new WorkspaceRegistry(config, store);
+  const restored = await restoredRegistry.openWorkspace(project, {
     conversationScopeId: "chat-1",
   });
   assert.equal(restored.workspace.id, first.workspace.id);
+
+  assert.throws(
+    () => restoredRegistry.getWorkspace("ws_missing"),
+    /Open the target project or worktree again and continue with the new workspaceId/,
+  );
   assert.equal(restored.includeBootstrapContext, false);
 });

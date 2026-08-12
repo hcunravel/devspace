@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -361,6 +362,7 @@ function toolWidgetDescriptorMeta(
 }
 
 const toolNames = {
+  listAllowedRoots: TOOL_NAMES.workspace.listAllowedRoots,
   openWorkspace: TOOL_NAMES.workspace.open,
   read: TOOL_NAMES.direct.read,
   write: TOOL_NAMES.direct.write,
@@ -432,13 +434,14 @@ function serverInstructions(config: ServerConfig): string {
   const artifactInstruction = config.artifactsEnabled && isArtifactDownloadSupportedPlatform()
     ? " When the user supplies or generates a file that is not present on the DevSpace host, use download_artifact with its native file value, the existing workspace ID, and a suitable relative destination path. The tool refuses overwrite, traversal, and unsafe parent paths. Never put signed URLs, native file objects, base64 content, or invented host paths in shell commands or logs."
     : "";
+  const rootDiscovery = `When the user has not identified the exact local project directory, call ${toolNames.listAllowedRoots} before ${toolNames.openWorkspace}; choose only a listed root or a directory under it and never guess a filesystem path. `;
 
   if (config.readOnlyLab) {
     return unifiedWorkspaceInstruction(config);
   }
 
   if (config.toolMode === "codex" && !config.readOnlyLab) {
-    return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per folder with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Keep Product Line, Task, Session, and Skill details internal unless clarification is required. Use ${toolNames.read} for reads, apply_patch for file changes, and exec_command for checks. Follow applicable project instructions.${artifactInstruction}`;
+    return `Use DevSpace as a zero-ceremony local coding workspace. ${rootDiscovery}Call ${toolNames.openWorkspace} once per folder with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. Keep Product Line, Task, Session, and Skill details internal unless clarification is required. Use ${toolNames.read} for reads, apply_patch for file changes, and exec_command for checks. Follow applicable project instructions.${artifactInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -460,7 +463,7 @@ function serverInstructions(config: ServerConfig): string {
     ? "A standing commit authorization is active: after a PASS acceptance report, commit exactly its accepted files without asking again. Never push."
     : "After PASS acceptance, preview the narrow commit and obtain explicit user confirmation before committing. Never push.";
 
-  return `Use DevSpace as a zero-ceremony local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Every managed implementation must end through finish_task with concrete checks and evidence; it owns acceptance reporting, exact-file commit policy, and Task closure. After an interruption, stale chat, or workflow error, call get_recovery_capsule instead of broadly rescanning the workspace. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
+  return `Use DevSpace as a zero-ceremony local coding workspace. ${rootDiscovery}Call ${toolNames.openWorkspace} once per project folder or worktree with the current request and intent, then reuse its workspaceId. open_workspace prepares workflow routing before returning; call prepare_work separately only if the request changes. When the user says the task is completely assigned to DevSpace, assess whether direct DevSpace tools can reliably complete and verify it; work directly when they can and use Codex only as the fallback when they cannot. Automatically resume a unique matching Task; ask only for genuine ambiguity, a new Product Line, high-risk action, or long-term route change. Keep internal IDs, workflow entities, and Skills out of the user-facing response. Every managed implementation must end through finish_task with concrete checks and evidence; it owns acceptance reporting, exact-file commit policy, and Task closure. After an interruption, stale chat, or workflow error, call get_recovery_capsule instead of broadly rescanning the workspace. Checkpoint meaningful Writer progress and hand off remaining work before the final response without asking the user to operate the lifecycle. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for checks. Do not modify files with ${toolNames.shell}. ${commitPolicy}${artifactInstruction}${showChanges}`;
 }
 
 function implementationRoutingDecision(
@@ -645,11 +648,16 @@ function formatUnavailableAgentProvider(provider: LocalAgentProviderAvailability
 
 function formatLocalAgentLine(agent: Pick<
   LocalAgentRecord,
-  "id" | "status" | "profileName" | "provider" | "model" | "thinking" | "executionPolicy"
+  "id" | "status" | "profileName" | "provider" | "model" | "acceptedModel" | "observedProvider" | "observedModel" | "usage" | "thinking" | "executionPolicy"
 >): string {
-  const model = agent.model ? ` ${agent.model}` : "";
+  const model = agent.acceptedModel ?? agent.model;
+  const accepted = model ? ` accepted=${model}` : "";
+  const observed = agent.observedModel
+    ? ` observed=${agent.observedProvider ?? agent.provider}/${agent.observedModel}`
+    : agent.status === "idle" ? ` observed=${agent.observedProvider ?? agent.provider}/unreported` : "";
+  const usage = agent.usage ? ` tokens=${agent.usage.totalTokens}` : "";
   const thinking = agent.thinking ? ` thinking=${agent.thinking}` : "";
-  return `${agent.id} ${agent.status} ${agent.profileName} ${agent.provider}${model}${thinking} access=${agent.executionPolicy}`;
+  return `${agent.id} ${agent.status} ${agent.profileName} ${agent.provider}${accepted}${observed}${thinking}${usage} access=${agent.executionPolicy}`;
 }
 
 function errorMessage(error: unknown): string {
@@ -2115,6 +2123,29 @@ export function createMcpServer(
 
   registerAppTool(
     server,
+    toolNames.listAllowedRoots,
+    {
+      title: "List allowed workspace roots",
+      description: "List local directories approved as workspace roots. Use this before open_workspace when the user has not identified the exact project directory.",
+      inputSchema: {},
+      outputSchema: {
+        roots: z.array(z.object({ name: z.string(), path: z.string() })),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const roots = config.allowedRoots.map((path) => ({ name: basename(path) || path, path }));
+      const result = `Allowed workspace roots:\n${roots.map((root) => `- ${root.name}: ${root.path}`).join("\n")}`;
+      return {
+        content: [textBlock(result)],
+        structuredContent: { roots },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     toolNames.openWorkspace,
     {
       title: "Open workspace",
@@ -3310,6 +3341,17 @@ export function createMcpServer(
           profileName: z.string(),
           provider: z.string(),
           model: z.string().optional(),
+          requestedModel: z.string().optional(),
+          acceptedModel: z.string().optional(),
+          observedProvider: z.string().optional(),
+          observedModel: z.string().optional(),
+          usage: z.object({
+            inputTokens: z.number().int().nonnegative().optional(),
+            cachedInputTokens: z.number().int().nonnegative().optional(),
+            outputTokens: z.number().int().nonnegative().optional(),
+            reasoningOutputTokens: z.number().int().nonnegative().optional(),
+            totalTokens: z.number().int().nonnegative(),
+          }).optional(),
           thinking: z.string().optional(),
           executionPolicy: z.string(),
           updatedAt: z.string(),
@@ -3330,6 +3372,11 @@ export function createMcpServer(
           profileName: agent.profileName,
           provider: agent.provider,
           model: agent.model,
+          requestedModel: agent.requestedModel,
+          acceptedModel: agent.acceptedModel,
+          observedProvider: agent.observedProvider,
+          observedModel: agent.observedModel,
+          usage: agent.usage,
           thinking: agent.thinking,
           executionPolicy: agent.executionPolicy,
           updatedAt: agent.updatedAt,
@@ -3381,6 +3428,17 @@ export function createMcpServer(
         profileName: z.string(),
         provider: z.string(),
         model: z.string().optional(),
+        requestedModel: z.string().optional(),
+        acceptedModel: z.string().optional(),
+        observedProvider: z.string().optional(),
+        observedModel: z.string().optional(),
+        usage: z.object({
+          inputTokens: z.number().int().nonnegative().optional(),
+          cachedInputTokens: z.number().int().nonnegative().optional(),
+          outputTokens: z.number().int().nonnegative().optional(),
+          reasoningOutputTokens: z.number().int().nonnegative().optional(),
+          totalTokens: z.number().int().nonnegative(),
+        }).optional(),
         thinking: z.string().optional(),
         executionPolicy: z.string(),
         taskPath: z.string(),
@@ -3536,6 +3594,7 @@ export function createMcpServer(
         target: agent,
         prompt: subagentPrompt,
         model: effectiveModel,
+        requestedModel: model ?? resolvedTask.routing.model,
         thinking: effectiveThinking,
         executionPolicy: effectivePolicy,
         purpose: "implementation",
@@ -3599,6 +3658,11 @@ export function createMcpServer(
           profileName: record.profileName,
           provider: record.provider,
           model: record.model,
+          requestedModel: record.requestedModel,
+          acceptedModel: record.acceptedModel,
+          observedProvider: record.observedProvider,
+          observedModel: record.observedModel,
+          usage: record.usage,
           thinking: record.thinking,
           executionPolicy: record.executionPolicy,
           taskPath: resolvedTask.path,
@@ -3793,6 +3857,17 @@ export function createMcpServer(
           profileName: z.string(),
           provider: z.string(),
           model: z.string().optional(),
+          requestedModel: z.string().optional(),
+          acceptedModel: z.string().optional(),
+          observedProvider: z.string().optional(),
+          observedModel: z.string().optional(),
+          usage: z.object({
+            inputTokens: z.number().int().nonnegative().optional(),
+            cachedInputTokens: z.number().int().nonnegative().optional(),
+            outputTokens: z.number().int().nonnegative().optional(),
+            reasoningOutputTokens: z.number().int().nonnegative().optional(),
+            totalTokens: z.number().int().nonnegative(),
+          }).optional(),
           thinking: z.string().optional(),
           executionPolicy: z.string(),
           providerSessionId: z.string().optional(),
@@ -3833,6 +3908,11 @@ export function createMcpServer(
           profileName: record.profileName,
           provider: record.provider,
           model: record.model,
+          requestedModel: record.requestedModel,
+          acceptedModel: record.acceptedModel,
+          observedProvider: record.observedProvider,
+          observedModel: record.observedModel,
+          usage: record.usage,
           thinking: record.thinking,
           executionPolicy: record.executionPolicy,
           providerSessionId: record.providerSessionId,

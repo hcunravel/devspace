@@ -42,6 +42,7 @@ export interface StartLocalAgentSessionInput {
   target: string;
   prompt: string;
   model?: string;
+  requestedModel?: string;
   thinking?: string;
   executionPolicy?: LocalAgentExecutionPolicy;
   parentAgentId?: string;
@@ -193,6 +194,9 @@ export class LocalAgentSessionRunner {
         completed = completionStore.completeRun(record.id, input.runId, {
           providerSessionId: result.providerSessionId ?? undefined,
           latestResponse,
+          observedProvider: result.provider,
+          observedModel: result.observedModel,
+          usage: result.usage,
         });
       } finally {
         completionStore.close();
@@ -325,6 +329,7 @@ export class LocalAgentSessionRunner {
           return store.beginRun(existing.id, {
             runId: localRunId,
             model,
+            requestedModel: input.requestedModel ?? input.model,
             thinking,
             executionPolicy,
           });
@@ -359,6 +364,7 @@ export class LocalAgentSessionRunner {
           profileName: target.name,
           provider: target.provider,
           model: target.model,
+          requestedModel: input.requestedModel ?? input.model,
           thinking: target.thinking,
           executionPolicy,
           parentAgentId: input.parentAgentId,

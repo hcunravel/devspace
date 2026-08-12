@@ -83,6 +83,37 @@ assert.deepEqual(codex.started[1], {
   modelReasoningEffort: "high",
 });
 
+const usageRuntime = new CodexSdkLocalAgentRuntime({
+  startThread: () => ({
+    id: "usage-thread",
+    async run(): Promise<RunResult> {
+      return {
+        finalResponse: "usage response",
+        items: [],
+        usage: {
+          input_tokens: 120,
+          cached_input_tokens: 40,
+          output_tokens: 30,
+          reasoning_output_tokens: 10,
+        },
+      };
+    },
+  }),
+  resumeThread: () => { throw new Error("unreachable"); },
+});
+const withUsage = await usageRuntime.run({
+  prompt: "measure usage",
+  workspace: "/tmp/project",
+  executionPolicy: "read_only",
+});
+assert.deepEqual(withUsage.usage, {
+  inputTokens: 120,
+  cachedInputTokens: 40,
+  outputTokens: 30,
+  reasoningOutputTokens: 10,
+  totalTokens: 150,
+});
+
 const schema = {
   type: "object",
   properties: { ok: { type: "boolean" } },

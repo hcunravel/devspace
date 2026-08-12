@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import type { ServerConfig } from "./config.js";
 import { readExecutionPolicy, type LocalAgentExecutionPolicy } from "./local-agent-execution-policy.js";
+import type { LocalAgentUsage } from "./local-agent-runtime.js";
 
 export type LocalAgentStatus = "starting" | "running" | "idle" | "error" | "stopped";
 export type LocalAgentSchedulerKind = "in_process" | "detached";
@@ -14,6 +15,11 @@ export interface LocalAgentRecord {
   profileName: string;
   provider: string;
   model?: string;
+  requestedModel?: string;
+  acceptedModel?: string;
+  observedProvider?: string;
+  observedModel?: string;
+  usage?: LocalAgentUsage;
   thinking?: string;
   executionPolicy: LocalAgentExecutionPolicy;
   parentAgentId?: string;
@@ -35,6 +41,7 @@ export interface CreateLocalAgentRecordInput {
   profileName: string;
   provider: string;
   model?: string;
+  requestedModel?: string;
   thinking?: string;
   executionPolicy: LocalAgentExecutionPolicy;
   parentAgentId?: string;
@@ -54,6 +61,11 @@ interface LocalAgentRow {
   profile_name: string;
   provider: string;
   model: string | null;
+  requested_model: string | null;
+  accepted_model: string | null;
+  observed_provider: string | null;
+  observed_model: string | null;
+  usage_json: string | null;
   thinking: string | null;
   execution_policy: string;
   parent_agent_id: string | null;
@@ -112,6 +124,8 @@ export class LocalAgentStore {
       profileName: input.profileName,
       provider: input.provider,
       model: input.model,
+      requestedModel: input.requestedModel,
+      acceptedModel: input.model,
       thinking: input.thinking,
       executionPolicy: input.executionPolicy,
       parentAgentId: input.parentAgentId,
@@ -131,6 +145,11 @@ export class LocalAgentStore {
           profile_name,
           provider,
           model,
+          requested_model,
+          accepted_model,
+          observed_provider,
+          observed_model,
+          usage_json,
           thinking,
           execution_policy,
           parent_agent_id,
@@ -141,7 +160,7 @@ export class LocalAgentStore {
           status,
           created_at,
           updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -150,6 +169,11 @@ export class LocalAgentStore {
         record.profileName,
         record.provider,
         record.model ?? null,
+        record.requestedModel ?? null,
+        record.acceptedModel ?? null,
+        null,
+        null,
+        null,
         record.thinking ?? null,
         record.executionPolicy,
         record.parentAgentId ?? null,
@@ -204,6 +228,11 @@ export class LocalAgentStore {
           profile_name = ?,
           provider = ?,
           model = ?,
+          requested_model = ?,
+          accepted_model = ?,
+          observed_provider = ?,
+          observed_model = ?,
+          usage_json = ?,
           thinking = ?,
           execution_policy = ?,
           parent_agent_id = ?,
@@ -224,6 +253,11 @@ export class LocalAgentStore {
         updated.profileName,
         updated.provider,
         updated.model ?? null,
+        updated.requestedModel ?? null,
+        updated.acceptedModel ?? null,
+        updated.observedProvider ?? null,
+        updated.observedModel ?? null,
+        updated.usage ? JSON.stringify(updated.usage) : null,
         updated.thinking ?? null,
         updated.executionPolicy,
         updated.parentAgentId ?? null,
@@ -251,6 +285,7 @@ export class LocalAgentStore {
     input: {
       runId: string;
       model?: string;
+      requestedModel?: string;
       thinking?: string;
       executionPolicy: LocalAgentExecutionPolicy;
     },
@@ -259,9 +294,10 @@ export class LocalAgentStore {
     const result = this.database.sqlite.prepare(
       `update local_agent_sessions set
         status = 'starting', run_id = ?, scheduler_kind = null, scheduler_handle = null,
-        model = ?, thinking = ?, execution_policy = ?, latest_response = null, error = null, updated_at = ?
+        model = ?, requested_model = ?, accepted_model = ?, observed_provider = null, observed_model = null,
+        usage_json = null, thinking = ?, execution_policy = ?, latest_response = null, error = null, updated_at = ?
        where id = ? and status not in ('starting', 'running')`,
-    ).run(input.runId, input.model ?? null, input.thinking ?? null, input.executionPolicy, now, id);
+    ).run(input.runId, input.model ?? null, input.requestedModel ?? null, input.model ?? null, input.thinking ?? null, input.executionPolicy, now, id);
     if (result.changes !== 1) throw new Error(`Subagent ${id} is already starting or running.`);
     return this.getRequired(id);
   }
@@ -285,14 +321,29 @@ export class LocalAgentStore {
   completeRun(
     id: string,
     runId: string,
-    input: { providerSessionId?: string; latestResponse: string },
+    input: {
+      providerSessionId?: string;
+      latestResponse: string;
+      observedProvider?: string;
+      observedModel?: string;
+      usage?: LocalAgentUsage;
+    },
   ): LocalAgentRecord {
     const now = new Date().toISOString();
     const result = this.database.sqlite.prepare(
       `update local_agent_sessions set
-        status = 'idle', provider_session_id = ?, latest_response = ?, error = null, updated_at = ?
+        status = 'idle', provider_session_id = ?, latest_response = ?, observed_provider = ?, observed_model = ?, usage_json = ?, error = null, updated_at = ?
        where id = ? and run_id = ? and status = 'running'`,
-    ).run(input.providerSessionId ?? null, input.latestResponse, now, id, runId);
+    ).run(
+      input.providerSessionId ?? null,
+      input.latestResponse,
+      input.observedProvider ?? null,
+      input.observedModel ?? null,
+      input.usage ? JSON.stringify(input.usage) : null,
+      now,
+      id,
+      runId,
+    );
     if (result.changes !== 1) throw new Error(`Subagent run conflict while completing ${id}/${runId}.`);
     return this.getRequired(id);
   }
@@ -387,6 +438,11 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     profileName: row.profile_name,
     provider: row.provider,
     model: row.model ?? undefined,
+    requestedModel: row.requested_model ?? undefined,
+    acceptedModel: row.accepted_model ?? row.model ?? undefined,
+    observedProvider: row.observed_provider ?? undefined,
+    observedModel: row.observed_model ?? undefined,
+    usage: row.usage_json ? JSON.parse(row.usage_json) as LocalAgentUsage : undefined,
     thinking: row.thinking ?? undefined,
     executionPolicy: readExecutionPolicy(row.execution_policy),
     parentAgentId: row.parent_agent_id ?? undefined,

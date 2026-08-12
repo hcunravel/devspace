@@ -141,6 +141,7 @@ try {
   const toolNames = toolList.tools.map((tool) => tool.name);
   assert.deepEqual([...toolNames].sort(), enabledToolNames(config).sort());
   for (const expected of [
+    "list_allowed_roots",
     "open_workspace",
     "read",
     "edit",
@@ -166,6 +167,13 @@ try {
   ]) {
     assert.ok(toolNames.includes(expected), `missing unified tool: ${expected}`);
   }
+
+  const allowedRootsResult = await client.callTool({ name: "list_allowed_roots", arguments: {} });
+  assert.equal(allowedRootsResult.isError, undefined, resultText(allowedRootsResult));
+  assert.deepEqual((allowedRootsResult.structuredContent as { roots: unknown[] }).roots, [{
+    name: "workspace",
+    path: workspaceRoot,
+  }]);
 
   const openWorkspaceTool = toolList.tools.find((tool) => tool.name === "open_workspace");
   assert.ok(openWorkspaceTool);

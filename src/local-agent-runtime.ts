@@ -25,6 +25,16 @@ export interface LocalAgentRunResult {
   finalResponse: string;
   items: unknown[];
   structured?: unknown;
+  observedModel?: string;
+  usage?: LocalAgentUsage;
+}
+
+export interface LocalAgentUsage {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  totalTokens: number;
 }
 
 export interface LocalAgentRuntime {
@@ -94,6 +104,15 @@ export class CodexSdkLocalAgentRuntime implements LocalAgentRuntime {
       providerSessionId: thread.id,
       finalResponse: turn.finalResponse,
       items: turn.items,
+      ...(turn.usage ? {
+        usage: {
+          inputTokens: turn.usage.input_tokens,
+          cachedInputTokens: turn.usage.cached_input_tokens,
+          outputTokens: turn.usage.output_tokens,
+          reasoningOutputTokens: turn.usage.reasoning_output_tokens,
+          totalTokens: turn.usage.input_tokens + turn.usage.output_tokens,
+        },
+      } : {}),
       ...(input.schema ? { structured: tryParseJson(turn.finalResponse) } : {}),
     };
   }

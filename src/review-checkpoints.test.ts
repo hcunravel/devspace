@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -49,6 +49,30 @@ try {
 
   const afterReviewed = await manager.reviewChanges({ workspaceId: "ws_review", root });
   assert.equal(afterReviewed.summary.files, 0);
+
+  await git(root, ["add", "."]);
+  await git(root, ["commit", "-m", "Commit review fixture changes"]);
+  const workspaceRoot = join(root, "packages", "app");
+  const siblingRoot = join(root, "packages", "other");
+  await mkdir(workspaceRoot, { recursive: true });
+  await mkdir(siblingRoot, { recursive: true });
+  await writeFile(join(workspaceRoot, "app.txt"), "app\n");
+  await writeFile(join(siblingRoot, "other.txt"), "other\n");
+  await git(root, ["add", "."]);
+  await git(root, ["commit", "-m", "Add nested workspaces"]);
+
+  const nestedManager = createReviewCheckpointManager();
+  await nestedManager.initializeWorkspace({ workspaceId: "ws_nested", root: workspaceRoot });
+  await writeFile(join(workspaceRoot, "app.txt"), "app changed\n");
+  await writeFile(join(siblingRoot, "other.txt"), "other changed\n");
+  const nestedReview = await nestedManager.reviewChanges({
+    workspaceId: "ws_nested",
+    root: workspaceRoot,
+    markReviewed: false,
+  });
+  assert.deepEqual(nestedReview.files.map((file) => file.path), ["app.txt"]);
+  assert.match(nestedReview.patch, /app changed/);
+  assert.doesNotMatch(nestedReview.patch, /other changed/);
 } finally {
   await rm(root, { recursive: true, force: true });
 }

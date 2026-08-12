@@ -89,11 +89,14 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
     let providerSessionId = input.providerSessionId ?? null;
     let finalResponse = "";
     let structured: unknown | undefined;
+    let observedModel: string | undefined;
+    let usage: LocalAgentRunResult["usage"];
     const items: unknown[] = [];
     for await (const message of messages) {
       items.push(message);
       const record = message as Record<string, unknown>;
       if (typeof record.session_id === "string") providerSessionId = record.session_id;
+      if (typeof record.model === "string") observedModel = record.model;
       if (record.type !== "result") continue;
       const resultError = claudeResultError(record);
       if (resultError) throw new Error(resultError);
@@ -102,6 +105,7 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
         finalResponse = extracted.finalResponse;
         structured = extracted.structured;
       }
+      usage = readProviderUsage(record.usage);
     }
 
     finalResponse = requireFinalResponse("Claude", finalResponse);
@@ -110,9 +114,32 @@ class ClaudeLocalAgentAdapter implements LocalAgentAdapter {
       providerSessionId,
       finalResponse,
       items,
+      ...(observedModel ? { observedModel } : {}),
+      ...(usage ? { usage } : {}),
       ...(structured !== undefined ? { structured } : {}),
     };
   }
+}
+
+function readProviderUsage(value: unknown): LocalAgentRunResult["usage"] {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const inputTokens = nonNegativeInteger(record.input_tokens);
+  const cachedInputTokens = nonNegativeInteger(record.cache_read_input_tokens ?? record.cached_input_tokens);
+  const outputTokens = nonNegativeInteger(record.output_tokens);
+  const reasoningOutputTokens = nonNegativeInteger(record.reasoning_output_tokens);
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens: (inputTokens ?? 0) + (outputTokens ?? 0),
+  };
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 export function claudeOutputFormatOptions(

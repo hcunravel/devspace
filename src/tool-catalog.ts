@@ -8,7 +8,7 @@ export type ToolCategory =
   | "delegation";
 
 export const TOOL_NAMES = {
-  workspace: { open: "open_workspace" },
+  workspace: { listAllowedRoots: "list_allowed_roots", open: "open_workspace" },
   direct: {
     read: "read", write: "write", edit: "edit", grep: "grep", glob: "glob", ls: "ls", shell: "bash",
     applyPatch: "apply_patch", execCommand: "exec_command", writeStdin: "write_stdin", showChanges: "show_changes",
@@ -65,6 +65,7 @@ const compactDelegationTools = new Set<string>([
   TOOL_NAMES.delegation.cancel,
 ]);
 const entries: ToolCatalogEntry[] = [
+  { name: TOOL_NAMES.workspace.listAllowedRoots, category: "workspace", enabled: always },
   { name: TOOL_NAMES.workspace.open, category: "workspace", enabled: always },
   { name: TOOL_NAMES.direct.read, category: "direct", enabled: always },
   { name: TOOL_NAMES.direct.edit, category: "direct", enabled: (config) => config.toolMode !== "codex" },

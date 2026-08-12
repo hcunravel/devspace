@@ -34,7 +34,14 @@ try {
     assertProviderAvailable: () => {},
     runProvider: async (provider, input) => {
       calls.push({ provider, prompt: input.prompt, access: input.executionPolicy });
-      return { provider, providerSessionId: "provider-session", finalResponse: "done", items: [] };
+      return {
+        provider,
+        providerSessionId: "provider-session",
+        finalResponse: "done",
+        items: [],
+        observedModel: "test-model-observed",
+        usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
+      };
     },
   });
   let scheduled: ScheduledLocalAgentRun | undefined;
@@ -60,6 +67,10 @@ try {
   });
   assert.equal(completed.status, "idle");
   assert.equal(completed.latestResponse, "done");
+  assert.equal(completed.acceptedModel, "test-model");
+  assert.equal(completed.observedProvider, "codex");
+  assert.equal(completed.observedModel, "test-model-observed");
+  assert.equal(completed.usage?.totalTokens, 15);
   assert.deepEqual(calls, [{
     provider: "codex",
     prompt: "Review carefully.\n\nTask:\nInspect it.",

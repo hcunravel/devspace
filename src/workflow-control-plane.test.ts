@@ -48,6 +48,7 @@ try {
   const misplacedRequest = control.prepareWork({ workspaceId: "ws_1", workspaceRoot, request: "实现招聘雷达数据闭环", intent: "design" });
   assert.equal(misplacedRequest.outcome, "confirmation_required");
   control.updateTaskStatus(misplacedLegacyTask.id, misplacedLegacyTask.revision, "archived");
+
   const first = control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot });
   assert.equal(first.mode, "writer");
   assert.throws(() => control.startWorkSession({ taskId: task.id, workspaceId: "ws_1", workspaceRoot }), /active Writer/);
@@ -100,6 +101,35 @@ try {
   });
   assert.equal(unrelated.outcome, "confirmation_required");
   control.close();
+
+  const crossDomainControl = new WorkflowControlPlane(join(root, "cross-domain-state"));
+  const aShareProduct = crossDomainControl.createProductLine({ slug: "a-share-v2", name: "A股 V2", workspaceId: "ws_as", workspaceRoot });
+  const aShareGoal = crossDomainControl.createGoal(aShareProduct.id, {
+    objective: "完成 A股 V2 数据与风险闭环", scopeIn: [], scopeOut: [], successCriteria: ["accepted"],
+    verification: [], stopConditions: [], status: "active",
+  });
+  const aShareMilestone = crossDomainControl.createMilestone({
+    productLineId: aShareProduct.id, goalId: aShareGoal.id, title: "A股 V2 Phase 1", outcome: "完成数据闭环", status: "active",
+  });
+  const aSharePlan = crossDomainControl.putPlan(aShareMilestone.id, 0, {
+    title: "A股 V2 Phase 1", scopeIn: [], scopeOut: [], validation: [], risks: [], status: "active",
+    steps: [{ step: "实现数据闭环", status: "in_progress" }],
+  });
+  const misplacedVerifiedTask = crossDomainControl.createTask({
+    planId: aSharePlan.id,
+    title: "英语口语训练的保存可靠性与复习闭环完成第一批优化",
+    lineageStatus: "verified",
+  });
+  const aSharePreparation = crossDomainControl.prepareWork({
+    workspaceId: "ws_as",
+    workspaceRoot,
+    request: "启动 A股 V2 Phase 1 数据闭环",
+    intent: "implement",
+  });
+  assert.equal(aSharePreparation.outcome, "started");
+  assert.notEqual(aSharePreparation.context?.task.id, misplacedVerifiedTask.id);
+  assert.equal(crossDomainControl.getTaskContext(misplacedVerifiedTask.id).session, undefined);
+  crossDomainControl.close();
 
   const legacyState = join(root, "legacy-state");
   const legacyWorkspace = join(root, "legacy-project");

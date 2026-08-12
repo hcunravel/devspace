@@ -17,12 +17,15 @@ try {
     provider: "codex",
     executionPolicy: "read_only",
     model: "gpt-5.4",
+    requestedModel: "gpt-5.4",
     thinking: "high",
   });
 
   assert.match(created.id, /^agt_[a-f0-9]{8}$/);
   assert.equal(created.status, "starting");
   assert.equal(store.get(created.id)?.thinking, "high");
+  assert.equal(store.get(created.id)?.requestedModel, "gpt-5.4");
+  assert.equal(store.get(created.id)?.acceptedModel, "gpt-5.4");
   assert.equal(store.get(created.id)?.profileName, "reviewer");
   assert.equal(store.get(created.id.slice(0, 7))?.id, created.id);
 
@@ -31,12 +34,17 @@ try {
     latestResponse: "done",
     providerSessionId: "thread_123",
     thinking: "medium",
+    observedProvider: "codex",
+    observedModel: "gpt-5.4-2026-08-01",
+    usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
   });
 
   assert.equal(updated.status, "idle");
   assert.equal(updated.thinking, "medium");
   assert.equal(store.get("thread_123")?.id, created.id);
   assert.equal(store.get(created.id)?.thinking, "medium");
+  assert.equal(store.get(created.id)?.observedModel, "gpt-5.4-2026-08-01");
+  assert.equal(store.get(created.id)?.usage?.totalTokens, 25);
   assert.equal(store.update(created.id, { latestResponse: undefined }).latestResponse, undefined);
   assert.deepEqual(
     store.list({ workspaceRoot: join(root, "project") }).map((agent) => agent.latestResponse),

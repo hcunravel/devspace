@@ -527,11 +527,15 @@ export class WorkflowControlPlane {
       const lineageText = `${row.product_line_name} ${row.milestone_title} ${row.milestone_outcome} ${plan.title} ${row.goal_payload}`;
       const taskSemantic = matchScore(request, `${task.title} ${task.scope.join(" ")}`);
       const lineageSemantic = matchScore(request, lineageText);
-      const semantic = Math.max(taskSemantic, lineageSemantic);
       const workspaceMatch = Number(row.workspace_match) === 1;
       const legacyLineageMismatch = task.lineageStatus === "legacy" && !genericResume && taskSemantic > 0 && lineageSemantic < 0.2;
+      const taskSpecificMatch = taskSemantic >= 0.2;
+      const genericWorkspaceResume = genericResume && workspaceMatch;
+      const score = legacyLineageMismatch || (!taskSpecificMatch && !genericWorkspaceResume)
+        ? 0
+        : taskSemantic + Math.min(lineageSemantic, 0.25) + (taskSpecificMatch && workspaceMatch ? 0.25 : 0) + (genericWorkspaceResume ? 0.35 : 0);
       return { task, productLineId: String(row.product_line_id), productLineName: String(row.product_line_name), outcome: String(row.milestone_outcome),
-        score: legacyLineageMismatch ? 0 : semantic + (semantic > 0 && workspaceMatch ? 0.25 : 0) + (genericResume && workspaceMatch ? 0.35 : 0) };
+        score };
     }).filter((candidate) => candidate.score > 0)
       .sort((left, right) => right.score - left.score || right.task.updatedAt.localeCompare(left.task.updatedAt));
   }
